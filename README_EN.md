@@ -9,6 +9,7 @@
 [简体中文](README.md) | English
 
 [![Release](https://img.shields.io/github/v/release/aibinzhang712/Mac-Screen-Assistant-open?style=flat-square&color=007AFF)](https://github.com/aibinzhang712/Mac-Screen-Assistant-open/releases/latest)
+[![Unit Tests](https://github.com/aibinzhang712/Mac-Screen-Assistant-open/actions/workflows/test.yml/badge.svg)](https://github.com/aibinzhang712/Mac-Screen-Assistant-open/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/github/license/aibinzhang712/Mac-Screen-Assistant-open?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%2027%2B%20%7C%20Apple%20Silicon-black?style=flat-square&logo=apple)](https://github.com/aibinzhang712/Mac-Screen-Assistant-open/releases/latest)
 [![Swift](https://img.shields.io/badge/Swift-6%20%7C%20AppKit%20%2B%20SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white)](Sources/main.swift)

@@ -18,7 +18,7 @@ Initial public open-source release on GitHub (`Mac-Screen-Assistant-open`).
 - **Multi-Display & External DDC/CI Dimming**: Per-display brightness routing via pointer location, Apple Silicon `IOAVService` DDC/CI (`VCP 0x10`) hardware control, `CGSetDisplayTransferByFormula` software fallback, and external glass HUD.
 - **Scroll & Trackpad Hover Dimming**: Fine-tune any display or keyboard backlight slider with mouse wheel or two-finger trackpad scroll.
 - **Native System Display & Menu Bar Controls**: Auto-Brightness, True Tone, Night Shift, Display Mirror / Extended Desktop, Keyboard Backlight (`[ Auto | Manual ]`), Sleep Displays, and 3-mode Menu Bar Visibility (`Always Show` / `Fullscreen Only` / `Auto-Hide`).
-- **Open-Source Infrastructure**: MIT `LICENSE`, bilingual `README.md` / `README_EN.md`, `CONTRIBUTING.md`, `SECURITY.md`, unified `scripts/test.sh`, and GitHub Issue/PR templates.
+- **Open-Source Infrastructure**: MIT `LICENSE`, bilingual `README.md` / `README_EN.md`, `CONTRIBUTING.md`, `SECURITY.md`, unified `scripts/test.sh`, GitHub Issue/PR templates, and GitHub Actions CI.
 
 ### Improved
 - Reorganized Settings window into 3 balanced native tabs (**Display & Brightness**, **Theater & Scenes**, **Tools & General**) with fixed safe height above the Dock.

@@ -1,0 +1,8 @@
+.DS_Store
+build/
+*.swp
+.swiftpm/
+.vscode/
+
+# Build & release artifacts
+dist/

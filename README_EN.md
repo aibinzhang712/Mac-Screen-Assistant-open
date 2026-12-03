@@ -27,6 +27,33 @@ It brings scattered macOS display controls and everyday screen utilities into on
 
 ---
 
+## Screenshots
+
+<div align="center">
+  <img src="docs/assets/desktop-control-center.jpg" width="100%" alt="Centered Desktop Control Center" />
+  <br />
+  <sub><b>Centered Desktop Control Center</b> · Bento glass two-column layout, external DDC badge & 1/64 fine sliders</sub>
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/menubar-popover.jpg" width="100%" alt="Menu Bar Popover" />
+      <br />
+      <sub><b>Menu Bar Control Center Popover</b> · Compact quick sliders & toggles</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/settings-window.jpg" width="100%" alt="Three-Tab Native Settings Window" />
+      <br />
+      <sub><b>Three-Tab Native Settings Window</b> · Display, Theater & Tools</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Features
 
 ### 1. Three Native Entry Points

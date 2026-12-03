@@ -27,6 +27,33 @@
 
 ---
 
+## 界面预览
+
+<div align="center">
+  <img src="docs/assets/desktop-control-center.jpg" width="100%" alt="桌面居中快捷控制中心" />
+  <br />
+  <sub><b>桌面居中快捷控制中心</b> · Bento 毛玻璃双栏布局、多屏 DDC 标识与 1/64 精细滑杆</sub>
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/menubar-popover.jpg" width="100%" alt="状态栏控制中心面板" />
+      <br />
+      <sub><b>状态栏控制中心面板</b> · 紧凑快速调光与常用开关</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/settings-window.jpg" width="100%" alt="三页签原生分组主窗口" />
+      <br />
+      <sub><b>三页签原生分组主窗口</b> · 显示与亮度 / 观影与场景 / 工具与通用</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 核心功能
 
 ### 1. 三种原生交互入口

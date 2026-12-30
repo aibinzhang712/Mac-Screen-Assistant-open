@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum Haptics {
     static func tick() {
@@ -83,13 +85,143 @@ enum SettingsTab: Int, CaseIterable, Equatable {
     }
 }
 
+/// Only the row that displays the new value needs a SwiftUI invalidation.
+/// Keep the latest target synchronous and leave hardware write scheduling untouched.
+final class BrightnessRowUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private var dirty = false
+    private var scheduled = false
+    private var nextRefresh: TimeInterval = 0
+
+    fileprivate func changed(on surface: ControlSurfaceUpdates) {
+        dirty = true
+        guard surface.isVisible, !scheduled else { return }
+        // Queue even the first invalidation so a burst in this run-loop turn
+        // paints once, with the final target rather than an intermediate step.
+        let delay = max(0, nextRefresh - ProcessInfo.processInfo.systemUptime)
+        scheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak surface] in
+            guard let self, let surface else { return }
+            self.scheduled = false
+            self.flush(on: surface)
+        }
+    }
+
+    fileprivate func flush(on surface: ControlSurfaceUpdates) {
+        guard dirty, surface.isVisible else { return }
+        dirty = false
+        nextRefresh = ProcessInfo.processInfo.systemUptime + surface.frameInterval
+        objectWillChange.send()
+    }
+}
+
+struct BrightnessContent<Content: View>: View {
+    @ObservedObject var updates: BrightnessRowUpdates
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+}
+
+/// A retained hosting view can be off screen without receiving onDisappear.
+/// Keep its local SwiftUI state, but detach from hardware updates until shown.
+final class ControlSurfaceUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private var subscription: AnyCancellable?
+    var isVisible: Bool { subscription != nil }
+
+    enum Slider: Hashable {
+        case display(CGDirectDisplayID)
+        case keyboard
+    }
+
+    private var rows: [Slider: BrightnessRowUpdates] = [:]
+    fileprivate private(set) var frameInterval: TimeInterval = 1 / 60
+
+    func row(_ slider: Slider) -> BrightnessRowUpdates {
+        if let row = rows[slider] { return row }
+        let row = BrightnessRowUpdates()
+        rows[slider] = row
+        return row
+    }
+
+    fileprivate func brightnessChanged(_ slider: Slider) {
+        rows[slider]?.changed(on: self)
+    }
+
+    fileprivate func retainDisplays(_ displays: [DisplayBrightnessItem]) {
+        rows = rows.filter { key, _ in
+            guard case let .display(id) = key else { return true }
+            return displays.contains { $0.id == id }
+        }
+    }
+
+    private var hiddenAtRevision: UInt64?
+
+    fileprivate func setVisible(_ visible: Bool, source: SettingsState, hasTimedContent: Bool) {
+        guard visible != isVisible else { return }
+        // Switching subscriptions alone must not lay out both panels on every reopen.
+        let stale = visible && hiddenAtRevision != nil && hiddenAtRevision != source.revision
+        if hasTimedContent || stale { objectWillChange.send() }
+        if visible {
+            hiddenAtRevision = nil
+            let fps = MainActor.assumeIsolated { NSScreen.main?.maximumFramesPerSecond ?? 60 }
+            frameInterval = 1 / Double(max(60, fps))
+            subscription = source.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            // A panel may have closed between a drag event and its trailing update.
+            for row in rows.values { row.flush(on: self) }
+        } else {
+            subscription = nil
+            hiddenAtRevision = source.revision
+        }
+    }
+}
+
 final class SettingsState: ObservableObject {
-    @Published var selectedTab: SettingsTab = .display
+    enum Surface: Equatable { case settings, desktop, popover }
+    let settingsUpdates = ControlSurfaceUpdates()
+    let desktopUpdates = ControlSurfaceUpdates()
+    let popoverUpdates = ControlSurfaceUpdates()
+    fileprivate private(set) var revision: UInt64 = 0
+    private var revisionObserver: AnyCancellable?
+
+    init() {
+        revisionObserver = objectWillChange.sink { [weak self] _ in self?.revision &+= 1 }
+    }
+
+    func setVisible(_ surface: Surface, _ visible: Bool) {
+        let updates: ControlSurfaceUpdates
+        switch surface {
+        case .settings: updates = settingsUpdates
+        case .desktop: updates = desktopUpdates
+        case .popover: updates = popoverUpdates
+        }
+        guard updates.isVisible != visible else { return }
+        let hasTimer = awake && (awakeExpiresAt != nil || surface == .settings)
+        updates.setVisible(visible, source: self, hasTimedContent: hasTimer || (surface == .settings && notice != nil))
+        // AppKit delegates deliver all visibility changes synchronously on main.
+        MainActor.assumeIsolated {
+            SliderScrollCatcherNSView.setMonitoring(
+                settingsUpdates.isVisible || desktopUpdates.isVisible || popoverUpdates.isVisible
+            )
+        }
+    }
+
+    weak var settingsWindow: NSWindow?
+    var selectedTab: SettingsTab = .display {
+        didSet {
+            guard selectedTab != oldValue else { return }
+            if settingsUpdates.isVisible { settingsUpdates.objectWillChange.send() }
+            else { revision &+= 1 }
+        }
+    }
     @Published var awake = false
     @Published var awakeSince: Date?
     @Published var awakeExpiresAt: Date?
     @Published var awakeDuration: TimeInterval?
     @Published var startup = false
+    @Published var startupSummary = StartupManager.Status.absent.detail
     @Published var ready = false
     @Published var permissionGranted = false
     @Published var status = "正在检查权限"
@@ -100,13 +232,49 @@ final class SettingsState: ObservableObject {
     @Published var trueTone = DisplayFeatureStatus.unsupported
     @Published var nightShift = DisplayFeatureStatus.unsupported
     @Published var displayMirror = DisplayFeatureStatus(supported: true, available: false, enabled: false)
+    @Published var displayMirrorSummary = ""
+    @Published var windowMaximizeExclusions: [String: String] = [:]
     @Published var menuBarVisibility: MenuBarVisibilityMode = .alwaysShown
-    @Published var keyboardBacklight = KeyboardBacklightStatus.unsupported
+    var keyboardBacklight = KeyboardBacklightStatus.unsupported {
+        didSet {
+            guard keyboardBacklight != oldValue else { return }
+            if keyboardBacklight.supported != oldValue.supported {
+                objectWillChange.send()
+            } else {
+                brightnessChanged(.keyboard)
+            }
+        }
+    }
     @Published var menuBarMode = true
     @Published var theaterMode = false
     @Published var autoTheaterFullScreen = true
     @Published var windowMaximizeEnabled = true
-    @Published var displays: [DisplayBrightnessItem] = []
+    var displays: [DisplayBrightnessItem] = [] {
+        didSet {
+            guard displays.elementsEqual(oldValue, by: { $0.id == $1.id }) else {
+                for surface in [settingsUpdates, desktopUpdates, popoverUpdates] {
+                    surface.retainDisplays(displays)
+                }
+                objectWillChange.send()
+                return
+            }
+            for (previous, item) in zip(oldValue, displays) where item != previous {
+                brightnessChanged(.display(item.id))
+            }
+        }
+    }
+
+    private func brightnessChanged(_ slider: ControlSurfaceUpdates.Slider) {
+        revision &+= 1
+        settingsUpdates.brightnessChanged(slider)
+        desktopUpdates.brightnessChanged(slider)
+        popoverUpdates.brightnessChanged(slider)
+    }
+
+    func currentDisplay(_ item: DisplayBrightnessItem) -> DisplayBrightnessItem {
+        displays.first { $0.id == item.id } ?? item
+    }
+
     @Published var notice: InlineNoticeModel?
 
     var isDarkWindow: Bool {
@@ -125,13 +293,13 @@ final class SettingsState: ObservableObject {
     var setMenuBarMode: (Bool) -> Void = { _ in }
     var setTheaterMode: (Bool) -> Void = { _ in }
     var setAutoTheaterFullScreen: (Bool) -> Void = { _ in }
+    var setWindowMaximizeExclusions: ([String: String]) -> Void = { _ in }
     var setWindowMaximizeEnabled: (Bool) -> Void = { _ in }
     var setAwake: (Bool) -> Void = { _ in }
     var setAwakeDuration: (TimeInterval?) -> Void = { _ in }
     var activateAwakeWithDuration: (TimeInterval?) -> Void = { _ in }
     var setStartup: (Bool) -> Void = { _ in }
     var setDisplayBrightness: (CGDirectDisplayID, Double) -> Void = { _, _ in }
-    var refreshDisplays: () -> Void = {}
     var openMainWindow: () -> Void = {}
     var clean: () -> Void = {}
     var permissions: () -> Void = {}
@@ -139,11 +307,159 @@ final class SettingsState: ObservableObject {
     var quit: () -> Void = {}
 }
 
+extension SettingsState {
+    var listenerLabel: String {
+        ready ? "运行中" : (permissionGranted ? "未就绪" : "待授权")
+    }
+    var listenerIssue: String {
+        permissionGranted ? "键盘监听未就绪" : "需要辅助功能权限"
+    }
+    var listenerAction: String {
+        permissionGranted ? "重新检测" : "前往授权"
+    }
+    func resolveListenerIssue() {
+        if permissionGranted { recheck() } else { permissions() }
+    }
+    var mirrorExplanation: String {
+        if !displayMirrorSummary.isEmpty { return displayMirrorSummary }
+        return displayMirror.canToggle ? (displayMirror.enabled ? "正在镜像" : "扩展桌面") : "连接外接显示器后可切换镜像或扩展桌面"
+    }
+    var mirrorLabel: String {
+        guard displayMirror.canToggle else { return "不可用" }
+        guard displayMirror.enabled else { return "扩展桌面" }
+        return displayMirrorSummary.split(separator: "·").first.map {
+            String($0).trimmingCharacters(in: .whitespaces)
+        } ?? "镜像中"
+    }
+    var sleepExplanation: String { "关闭显示器，移动鼠标或按键唤醒。系统休眠遵循当前电源设置" }
+
+}
+
+/// The labels use whole minutes. Anchor refreshes to the timer's own boundaries
+/// so changing another setting or moving a slider cannot postpone a tick.
+struct AwakeStatusText: View, Equatable {
+    let surface: SettingsState.Surface
+    let visible: Bool
+    let awake: Bool
+    let since: Date?
+    let expires: Date?
+    let duration: TimeInterval?
+
+    init(_ state: SettingsState, surface: SettingsState.Surface, visible: Bool) {
+        self.surface = surface
+        self.visible = visible
+        awake = state.awake
+        since = state.awakeSince
+        expires = state.awakeExpiresAt
+        duration = state.awakeDuration
+    }
+
+    private func label(at date: Date) -> String {
+        guard awake else { return surface == .popover ? "关闭" : "已关闭" }
+        if surface == .settings, let since {
+            let detail = expires.map { "剩余 \(KeepAwakeFormat.remaining($0.timeIntervalSince(date)))" }
+                ?? "已常亮 \(KeepAwakeFormat.duration(date.timeIntervalSince(since)))"
+            return "正在阻止自动休眠 · \(detail)"
+        }
+        guard let expires else { return KeepAwakeFormat.presetLabel(duration) }
+        let totalMinutes = Int(ceil(max(0, expires.timeIntervalSince(date)) / 60))
+        if totalMinutes < 60 { return "剩 \(max(1, totalMinutes)) 分" }
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        return minutes == 0 ? "剩 \(hours) 小时" : String(format: "剩 %d:%02d", hours, minutes)
+    }
+
+    var body: some View {
+        if visible, awake, let reference = expires ?? (surface == .settings ? since : nil) {
+            let start = reference.addingTimeInterval(floor(Date().timeIntervalSince(reference) / 60) * 60)
+            TimelineView(.periodic(from: start, by: 60)) { context in
+                Text(label(at: context.date))
+            }
+        } else {
+            Text(label(at: .now))
+        }
+    }
+}
+
+extension MenuBarVisibilityMode {
+    static let panelModes: [Self] = [.alwaysShown, .fullScreenOnly, .alwaysHidden]
+    var panelIndex: Int? { Self.panelModes.firstIndex(of: self) }
+    var panelTitle: String {
+        switch self {
+        case .alwaysShown: return "常驻显示"
+        case .fullScreenOnly: return "仅全屏隐藏"
+        case .alwaysHidden: return "自动隐藏"
+        case .desktopOnly: return "仅桌面隐藏"
+        }
+    }
+    static var panelSegments: [TactileSegmentedControl.Segment] {
+        panelModes.map { TactileSegmentedControl.Segment(title: $0.panelTitle) }
+    }
+}
+
+private struct WindowShortcutExclusionMenu: View {
+    let state: SettingsState
+    @ObservedObject private var updates: ControlSurfaceUpdates
+
+    init(state: SettingsState) {
+        self.state = state
+        self.updates = state.settingsUpdates
+    }
+
+    private func chooseApplication() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.message = "在所选应用中保留原有的 ⌘↩ 快捷键"
+        panel.prompt = "排除"
+        panel.begin { result in
+            guard result == .OK else { return }
+            var updated = state.windowMaximizeExclusions
+            for url in panel.urls {
+                guard let identifier = Bundle(url: url)?.bundleIdentifier else { continue }
+                updated[identifier] = url.deletingPathExtension().lastPathComponent
+            }
+            state.setWindowMaximizeExclusions(updated)
+        }
+    }
+
+    var body: some View {
+        Menu {
+            Button("选择应用…", action: chooseApplication)
+            if !state.windowMaximizeExclusions.isEmpty {
+                Divider()
+                ForEach(state.windowMaximizeExclusions.keys.sorted(), id: \.self) { identifier in
+                    Button("移除 " + (state.windowMaximizeExclusions[identifier] ?? identifier)) {
+                        var updated = state.windowMaximizeExclusions
+                        updated.removeValue(forKey: identifier)
+                        state.setWindowMaximizeExclusions(updated)
+                    }
+                }
+            }
+        } label: {
+            Text(state.windowMaximizeExclusions.isEmpty ? "排除应用" : "排除应用 (\(state.windowMaximizeExclusions.count))")
+        }
+        .fixedSize()
+        .controlSize(.small)
+        .help("在排除的应用中保留原有的 ⌘↩ 快捷键")
+    }
+}
+
 final class ObservableBox<Value: Equatable>: ObservableObject {
-    @Published var value: Value
+    let objectWillChange = ObservableObjectPublisher()
+    private var storage: Value
+    var value: Value {
+        get { storage }
+        set {
+            guard storage != newValue else { return }
+            objectWillChange.send()
+            storage = newValue
+        }
+    }
 
     init(_ initial: Value) {
-        self.value = initial
+        storage = initial
     }
 }
 
@@ -268,6 +584,7 @@ struct TactileSegmentedControl: View {
     var isCompact: Bool = false
     var trackHeight: CGFloat = 24
     var fixedWidth: CGFloat? = nil
+    var isOnGlass: Bool = false
     let onSelect: (Int) -> Void
 
     @StateObject private var hoveredIndex = ObservableBox<Int?>(nil)
@@ -277,10 +594,18 @@ struct TactileSegmentedControl: View {
         let inset: CGFloat = 2
         let trackRadius: CGFloat = 7
         let thumbRadius: CGFloat = 5.5
-        let trackFill = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
-        let trackBorder = isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)
-        let thumbFill = isDark ? Color.white.opacity(0.20) : Color.white
-        let thumbBorder = isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.07)
+        let trackFill = isOnGlass
+            ? Color.primary.opacity(isDark ? 0.09 : 0.07)
+            : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+        let trackBorder = isOnGlass
+            ? Color.clear
+            : (isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
+        let thumbFill = isOnGlass
+            ? (isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.72))
+            : (isDark ? Color.white.opacity(0.20) : Color.white)
+        let thumbBorder = isOnGlass
+            ? (isDark ? Color.white.opacity(0.12) : Color.white.opacity(0.45))
+            : (isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.07))
         let count = max(1, segments.count)
 
         ZStack {
@@ -792,83 +1117,88 @@ enum SliderScrollDeltaMath {
 }
 
 private final class SliderScrollCatcherNSView: NSView {
-    var currentValue: Double = 0
+    var liveValue: () -> Double = { 0 }
     var onValueChange: (Double) -> Void = { _ in }
     private var lastEdge: Bool?
-    private var monitor: Any?
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
+    // NSEvent's local monitors receive scroll events for every window. Install
+    // just one, and only while a visible surface can receive wheel input.
+    private static let attached = NSHashTable<SliderScrollCatcherNSView>.weakObjects()
+    private static var monitor: Any?
+    private static var monitoring = false
+
+    static func setMonitoring(_ enabled: Bool) {
+        monitoring = enabled
+        updateMonitor()
     }
+
+    private static func updateMonitor() {
+        guard monitoring, attached.count > 0 else {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            return
+        }
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            guard let window = event.window, window.isVisible else { return event }
+            for slider in attached.allObjects where slider.window === window {
+                if slider.handleScroll(event) { return nil }
+            }
+            return event
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            installMonitorIfNeeded()
+            Self.attached.add(self)
         } else {
-            removeMonitor()
+            Self.attached.remove(self)
         }
+        Self.updateMonitor()
     }
 
-    private func installMonitorIfNeeded() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self,
-                  let targetWindow = self.window,
-                  event.window === targetWindow,
-                  !self.isHiddenOrHasHiddenAncestor else {
-                return event
-            }
-            let localPoint = self.convert(event.locationInWindow, from: nil)
-            guard self.bounds.insetBy(dx: -4, dy: -3).contains(localPoint) else {
-                return event
-            }
-            if let delta = SliderScrollDeltaMath.delta(
-                scrollingDeltaX: event.scrollingDeltaX,
-                scrollingDeltaY: event.scrollingDeltaY,
-                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
-                isDirectionInverted: event.isDirectionInvertedFromDevice,
-                momentumPhase: event.momentumPhase
-            ) {
-                let next = DisplayBrightnessMath.clamp(self.currentValue + delta)
-                self.currentValue = next
-                let atEdge = next <= 0.0001 ? false : (next >= 0.9999 ? true : nil)
-                if let atEdge, self.lastEdge != atEdge {
-                    Haptics.tick()
-                }
-                self.lastEdge = atEdge
-                self.onValueChange(next)
-            }
-            return nil
-        }
-    }
-
-    private func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-    }
-
-    deinit {
-        removeMonitor()
+    private func handleScroll(_ event: NSEvent) -> Bool {
+        guard !isHiddenOrHasHiddenAncestor else { return false }
+        let area = visibleRect
+        guard !area.isEmpty, area.insetBy(dx: -4, dy: -3).contains(convert(event.locationInWindow, from: nil))
+        else { return false }
+        guard let delta = SliderScrollDeltaMath.delta(
+            scrollingDeltaX: event.scrollingDeltaX,
+            scrollingDeltaY: event.scrollingDeltaY,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            isDirectionInverted: event.isDirectionInvertedFromDevice,
+            momentumPhase: event.momentumPhase
+        ) else { return true }
+        let currentValue = liveValue()
+        let next = DisplayBrightnessMath.clamp(currentValue + delta)
+        guard next != currentValue else { return false }
+        let edge = next <= 0.0001 ? false : (next >= 0.9999 ? true : nil)
+        if let edge, lastEdge != edge { Haptics.tick() }
+        lastEdge = edge
+        onValueChange(next)
+        return true
     }
 }
 
 struct SliderScrollWheelCatcher: NSViewRepresentable {
-    let value: Double
+    let liveValue: () -> Double
     let onValueChange: (Double) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = SliderScrollCatcherNSView()
-        view.currentValue = value
+        view.liveValue = liveValue
         view.onValueChange = onValueChange
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let catcher = nsView as? SliderScrollCatcherNSView else { return }
-        catcher.currentValue = value
+        catcher.liveValue = liveValue
         catcher.onValueChange = onValueChange
     }
 }
@@ -876,8 +1206,10 @@ struct SliderScrollWheelCatcher: NSViewRepresentable {
 struct DisplayBrightnessSlider: View {
     let displayName: String
     let value: Double
+    let liveValue: () -> Double
     let isDarkWindow: Bool
     let reduceMotion: Bool
+    var isOnGlass: Bool = false
     let onChange: (Double) -> Void
 
     @StateObject private var isHovered = ObservableBox(false)
@@ -889,6 +1221,9 @@ struct DisplayBrightnessSlider: View {
         let active = isHovered.value || isDragging.value
         let trackHeight: CGFloat = active ? 5.0 : 4.0
         let thumbSize: CGFloat = isDragging.value ? 16.0 : 15.0
+        let trackInactiveFill: Color = isOnGlass
+            ? (isDarkWindow ? Color.white.opacity(0.18) : Color.black.opacity(0.14))
+            : (isDarkWindow ? Color.white.opacity(0.14) : Color.black.opacity(0.10))
 
         GeometryReader { geo in
             let totalWidth = max(thumbSize + 1, geo.size.width)
@@ -898,7 +1233,7 @@ struct DisplayBrightnessSlider: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(isDarkWindow ? Color.white.opacity(0.14) : Color.black.opacity(0.10))
+                    .fill(trackInactiveFill)
                     .frame(height: trackHeight)
 
                 Capsule()
@@ -932,7 +1267,7 @@ struct DisplayBrightnessSlider: View {
                             Haptics.tick()
                         }
                         hitEdge.value = atEdge
-                        onChange(next)
+                        if next != liveValue() { onChange(next) }
                     }
                     .onEnded { _ in
                         isDragging.value = false
@@ -942,7 +1277,7 @@ struct DisplayBrightnessSlider: View {
         }
         .frame(height: 18)
         .background(
-            SliderScrollWheelCatcher(value: clamped, onValueChange: onChange)
+            SliderScrollWheelCatcher(liveValue: liveValue, onValueChange: onChange)
         )
         .onHover { isHovered.value = $0 }
         .animation(DSMotion.press(reduceMotion), value: isDragging.value)
@@ -951,11 +1286,14 @@ struct DisplayBrightnessSlider: View {
         .accessibilityLabel("\(displayName) 亮度")
         .accessibilityValue("\(Int((clamped * 100).rounded()))%")
         .accessibilityAdjustableAction { direction in
+            let clamped = DisplayBrightnessMath.clamp(liveValue())
             switch direction {
             case .increment:
-                onChange(DisplayBrightnessMath.stepped(clamped, isUp: true))
+                let next = DisplayBrightnessMath.stepped(clamped, isUp: true)
+                if next != clamped { onChange(next) }
             case .decrement:
-                onChange(DisplayBrightnessMath.stepped(clamped, isUp: false))
+                let next = DisplayBrightnessMath.stepped(clamped, isUp: false)
+                if next != clamped { onChange(next) }
             @unknown default:
                 break
             }
@@ -979,6 +1317,7 @@ private struct RowIcon: View {
 
 private struct DisplayBrightnessRow: View {
     let item: DisplayBrightnessItem
+    let liveValue: () -> Double
     let isDarkWindow: Bool
     let reduceMotion: Bool
     let onChange: (Double) -> Void
@@ -996,7 +1335,7 @@ private struct DisplayBrightnessRow: View {
                     .help(item.name)
 
                 if item.mode != .native {
-                    Text(item.mode.shortLabel)
+                    Text(item.modeShortLabel)
                         .font(DSFont.chip)
                         .foregroundStyle(DSText.secondary(isDarkWindow))
                         .padding(.horizontal, 5)
@@ -1006,7 +1345,7 @@ private struct DisplayBrightnessRow: View {
                                 .fill(isDarkWindow ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
                         )
                         .fixedSize(horizontal: true, vertical: false)
-                        .help(item.mode.label)
+                        .help(item.modeHelp)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1015,6 +1354,7 @@ private struct DisplayBrightnessRow: View {
                 DisplayBrightnessSlider(
                     displayName: item.name,
                     value: item.brightness,
+                    liveValue: liveValue,
                     isDarkWindow: isDarkWindow,
                     reduceMotion: reduceMotion,
                     onChange: onChange
@@ -1037,6 +1377,7 @@ struct KeyboardModeSwitch: View {
     let isDark: Bool
     let reduceMotion: Bool
     var isCompact: Bool = false
+    var isOnGlass: Bool = false
     let onSelectAuto: (Bool) -> Void
 
     @StateObject private var hoveredIndex = ObservableBox<Int?>(nil)
@@ -1047,10 +1388,18 @@ struct KeyboardModeSwitch: View {
         let inset: CGFloat = 2
         let trackRadius: CGFloat = 5.5
         let thumbRadius: CGFloat = 4
-        let trackFill = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
-        let trackBorder = isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07)
-        let thumbFill = isDark ? Color.white.opacity(0.20) : Color.white
-        let thumbBorder = isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.07)
+        let trackFill = isOnGlass
+            ? Color.primary.opacity(isDark ? 0.09 : 0.07)
+            : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+        let trackBorder = isOnGlass
+            ? Color.clear
+            : (isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
+        let thumbFill = isOnGlass
+            ? (isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.72))
+            : (isDark ? Color.white.opacity(0.20) : Color.white)
+        let thumbBorder = isOnGlass
+            ? (isDark ? Color.white.opacity(0.12) : Color.white.opacity(0.45))
+            : (isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.07))
         let segmentWidth = (totalWidth - inset * 2) / 2
         let innerHeight = height - inset * 2
 
@@ -1131,6 +1480,7 @@ struct KeyboardModeSwitch: View {
 
 private struct KeyboardBacklightRow: View {
     let status: KeyboardBacklightStatus
+    let liveValue: () -> Double
     let isDarkWindow: Bool
     let reduceMotion: Bool
     let onChangeBrightness: (Double) -> Void
@@ -1168,6 +1518,7 @@ private struct KeyboardBacklightRow: View {
                 DisplayBrightnessSlider(
                     displayName: "键盘背光",
                     value: status.brightness,
+                    liveValue: liveValue,
                     isDarkWindow: isDarkWindow,
                     reduceMotion: reduceMotion,
                     onChange: onChangeBrightness
@@ -1192,6 +1543,7 @@ private struct GroupedToggleRow<Subtitle: View>: View {
     let isEnabled: Bool
     var keycaps: [String] = []
     var unavailableLabel: String? = nil
+    var shortcutSettings: SettingsState? = nil
     let isDarkWindow: Bool
     let reduceMotion: Bool
     let accessibilityId: String
@@ -1219,6 +1571,9 @@ private struct GroupedToggleRow<Subtitle: View>: View {
 
             Spacer(minLength: 10)
 
+            if let shortcutSettings {
+                WindowShortcutExclusionMenu(state: shortcutSettings)
+            }
             if !isEnabled, let unavailableLabel {
                 Text(unavailableLabel)
                     .font(DSFont.button)
@@ -1294,15 +1649,6 @@ private struct MenuBarControlRow: View {
     let reduceMotion: Bool
     let onSelect: (MenuBarVisibilityMode) -> Void
 
-    private var selectedIndex: Int? {
-        switch mode {
-        case .alwaysShown: return 0
-        case .fullScreenOnly: return 1
-        case .alwaysHidden: return 2
-        case .desktopOnly: return nil
-        }
-    }
-
     var body: some View {
         HStack(spacing: 10) {
             RowIcon(systemName: "menubar.rectangle", isDark: isDarkWindow)
@@ -1322,25 +1668,15 @@ private struct MenuBarControlRow: View {
             Spacer(minLength: 8)
 
             TactileSegmentedControl(
-                segments: [
-                    TactileSegmentedControl.Segment(title: "常驻显示"),
-                    TactileSegmentedControl.Segment(title: "仅全屏隐藏"),
-                    TactileSegmentedControl.Segment(title: "自动隐藏")
-                ],
-                selectedIndex: selectedIndex,
+                segments: MenuBarVisibilityMode.panelSegments,
+                selectedIndex: mode.panelIndex,
                 isEnabled: true,
                 tint: .brightness,
                 isDark: isDarkWindow,
                 reduceMotion: reduceMotion,
                 fixedWidth: 228
             ) { index in
-                let nextMode: MenuBarVisibilityMode
-                switch index {
-                case 0: nextMode = .alwaysShown
-                case 1: nextMode = .fullScreenOnly
-                default: nextMode = .alwaysHidden
-                }
-                onSelect(nextMode)
+                onSelect(MenuBarVisibilityMode.panelModes[index])
             }
             .accessibilityIdentifier("menuBarVisibilityControl")
         }
@@ -1425,12 +1761,25 @@ private struct InlineNotice: View {
     }
 }
 
-private struct SettingsTabBar: View {
-    @Binding var selectedTab: SettingsTab
+private struct SettingsTabBar: View, Equatable {
+    let state: SettingsState
+    let selectedTab: SettingsTab
     let isDarkWindow: Bool
     let reduceMotion: Bool
 
     @StateObject private var hoveredTab = ObservableBox<SettingsTab?>(nil)
+
+    // Unrelated changes to status, timers and display features leave this strip intact.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.state === rhs.state && lhs.selectedTab == rhs.selectedTab &&
+            lhs.isDarkWindow == rhs.isDarkWindow && lhs.reduceMotion == rhs.reduceMotion
+    }
+
+    private var selectionAnimation: Animation? {
+        guard let window = state.settingsWindow, window.isVisible,
+              !window.isMiniaturized, window.occlusionState.contains(.visible) else { return nil }
+        return DSMotion.snappy(reduceMotion)
+    }
 
     var body: some View {
         let tabs = SettingsTab.allCases
@@ -1472,6 +1821,7 @@ private struct SettingsTabBar: View {
                         )
                         .frame(width: segmentWidth, height: innerHeight)
                         .offset(x: CGFloat(selectedIndex) * segmentWidth)
+                        .animation(selectionAnimation, value: selectedIndex)
 
                     HStack(spacing: 0) {
                         ForEach(tabs, id: \.rawValue) { tab in
@@ -1488,7 +1838,6 @@ private struct SettingsTabBar: View {
             .padding(inset)
         }
         .frame(height: trackHeight)
-        .animation(DSMotion.snappy(reduceMotion), value: selectedTab)
     }
 
     private func tabButton(
@@ -1506,7 +1855,7 @@ private struct SettingsTabBar: View {
         return Button {
             Haptics.tick()
             if selectedTab != tab {
-                selectedTab = tab
+                state.selectedTab = tab
             }
         } label: {
             HStack(spacing: 6) {
@@ -1519,6 +1868,7 @@ private struct SettingsTabBar: View {
                     .foregroundStyle(labelColor)
                     .lineLimit(1)
             }
+            .animation(selectionAnimation, value: isSelected)
             .frame(width: width, height: height)
             .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
@@ -1535,15 +1885,26 @@ private struct SettingsTabBar: View {
 }
 
 struct SettingsView: View {
-    @ObservedObject var state: SettingsState
+    let state: SettingsState
+    @ObservedObject private var updates: ControlSurfaceUpdates
+
+    init(state: SettingsState) {
+        self.state = state
+        self.updates = state.settingsUpdates
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var switchingHint = ObservableBox(false)
+
+    private var isDarkWindow: Bool {
+        state.appAppearance.resolvesToDark(systemIsDark: colorScheme == .dark)
+    }
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
             .font(DSFont.sectionHeader)
-            .foregroundStyle(DSText.primary(state.isDarkWindow))
+            .foregroundStyle(DSText.primary(isDarkWindow))
             .padding(.leading, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityAddTraits(.isHeader)
@@ -1554,19 +1915,19 @@ struct SettingsView: View {
         VStack(spacing: 0, content: content)
             .clipShape(RoundedRectangle(cornerRadius: DSRadius.card, style: .continuous))
             .background(
-                CardSurface(isDark: state.isDarkWindow, reduceTransparency: reduceTransparency)
+                CardSurface(isDark: isDarkWindow, reduceTransparency: reduceTransparency)
             )
     }
 
     private var statusIndicator: some View {
-        let dotColor = state.ready ? DSAccent.green(state.isDarkWindow) : Color.orange
+        let dotColor = state.ready ? DSAccent.green(isDarkWindow) : Color.orange
         return HStack(spacing: 5) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 6, height: 6)
-            Text(state.ready ? "运行中" : "待授权")
+            Text(state.listenerLabel)
                 .font(DSFont.caption)
-                .foregroundStyle(state.ready ? DSText.secondary(state.isDarkWindow) : DSTint.warning.text(state.isDarkWindow))
+                .foregroundStyle(state.ready ? DSText.secondary(isDarkWindow) : DSTint.warning.text(isDarkWindow))
         }
         .help("关闭窗口后仍在后台运行")
     }
@@ -1575,18 +1936,18 @@ struct SettingsView: View {
         HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: DSRadius.headerBadge, style: .continuous)
-                    .fill(DSAccent.blue(state.isDarkWindow).opacity(state.isDarkWindow ? 0.18 : 0.10))
+                    .fill(DSAccent.blue(isDarkWindow).opacity(isDarkWindow ? 0.18 : 0.10))
                     .frame(width: 28, height: 28)
 
                 Image(systemName: "display")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(DSAccent.blue(state.isDarkWindow))
+                    .foregroundStyle(DSAccent.blue(isDarkWindow))
             }
             .accessibilityHidden(true)
 
             Text("屏幕助手")
                 .font(DSFont.appTitle)
-                .foregroundStyle(DSText.primary(state.isDarkWindow))
+                .foregroundStyle(DSText.primary(isDarkWindow))
 
             Spacer()
 
@@ -1597,47 +1958,25 @@ struct SettingsView: View {
     private var permissionGuideCard: some View {
         card {
             HStack(spacing: 12) {
-                RowIcon(systemName: "lock.shield", isDark: state.isDarkWindow)
+                RowIcon(systemName: "lock.shield", isDark: isDarkWindow)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    if state.permissionGranted {
-                        Text("键盘监听未就绪")
-                            .font(DSFont.rowTitle)
-                            .foregroundStyle(DSText.primary(state.isDarkWindow))
-                        Text(state.status)
-                            .font(DSFont.rowSubtitle)
-                            .foregroundStyle(DSText.secondary(state.isDarkWindow))
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text("需要辅助功能权限")
-                            .font(DSFont.rowTitle)
-                            .foregroundStyle(DSText.primary(state.isDarkWindow))
-                        Text("授权后即可启用亮度键微调与屏幕清洁；若已勾选仍无效，请移除后重新添加")
-                            .font(DSFont.rowSubtitle)
-                            .foregroundStyle(DSText.secondary(state.isDarkWindow))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text(state.listenerIssue)
+                        .font(DSFont.rowTitle)
+                        .foregroundStyle(DSText.primary(isDarkWindow))
+                    Text(state.permissionGranted ? state.status : "授权后可用亮度键微调、窗口快捷铺满与屏幕清洁")
+                        .font(DSFont.rowSubtitle)
+                        .foregroundStyle(DSText.secondary(isDarkWindow))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 10)
-
-                if state.permissionGranted {
-                    AccentPushButton(
-                        title: "重新检测",
-                        isDarkWindow: state.isDarkWindow,
-                        reduceMotion: reduceMotion,
-                        action: state.recheck
-                    )
-                    .help("重新检测键盘监听状态")
-                } else {
-                    AccentPushButton(
-                        title: "前往授权",
-                        isDarkWindow: state.isDarkWindow,
-                        reduceMotion: reduceMotion,
-                        action: state.permissions
-                    )
-                    .help("前往系统设置授予辅助功能权限")
-                }
+                AccentPushButton(
+                    title: state.listenerAction,
+                    isDarkWindow: isDarkWindow,
+                    reduceMotion: reduceMotion,
+                    action: state.resolveListenerIssue
+                )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1650,7 +1989,7 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("亮度")
                         .font(DSFont.sectionHeader)
-                        .foregroundStyle(DSText.primary(state.isDarkWindow))
+                        .foregroundStyle(DSText.primary(isDarkWindow))
                         .accessibilityAddTraits(.isHeader)
 
                     Spacer(minLength: 8)
@@ -1663,7 +2002,7 @@ struct SettingsView: View {
                             : state.status
                     )
                     .font(DSFont.caption)
-                    .foregroundStyle(state.ready ? DSText.secondary(state.isDarkWindow) : DSTint.warning.text(state.isDarkWindow))
+                    .foregroundStyle(state.ready ? DSText.secondary(isDarkWindow) : DSTint.warning.text(isDarkWindow))
                     .lineLimit(1)
                 }
                 .padding(.horizontal, 4)
@@ -1673,38 +2012,45 @@ struct SettingsView: View {
                         HStack {
                             Text("未检测到支持调节的显示器")
                                 .font(DSFont.rowTitle)
-                                .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                                .foregroundStyle(DSText.secondary(isDarkWindow))
                             Spacer()
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                     } else {
-                        ForEach(Array(state.displays.enumerated()), id: \.element.id) { index, display in
+                        ForEach(Array(state.displays.enumerated()), id: \.element.id) { index, item in
                             if index > 0 {
-                                HairlineDivider(isDark: state.isDarkWindow)
+                                HairlineDivider(isDark: isDarkWindow)
                             }
 
-                            DisplayBrightnessRow(
-                                item: display,
-                                isDarkWindow: state.isDarkWindow,
-                                reduceMotion: reduceMotion
-                            ) { nextValue in
-                                state.setDisplayBrightness(display.id, nextValue)
+                            BrightnessContent(updates: updates.row(.display(item.id))) {
+                                let display = state.currentDisplay(item)
+                                DisplayBrightnessRow(
+                                    item: display,
+                                    liveValue: { state.currentDisplay(item).brightness },
+                                    isDarkWindow: isDarkWindow,
+                                    reduceMotion: reduceMotion
+                                ) { nextValue in
+                                    state.setDisplayBrightness(display.id, nextValue)
+                                }
                             }
                         }
 
                         if state.keyboardBacklight.supported {
                             if !state.displays.isEmpty {
-                                HairlineDivider(isDark: state.isDarkWindow)
+                                HairlineDivider(isDark: isDarkWindow)
                             }
 
-                            KeyboardBacklightRow(
-                                status: state.keyboardBacklight,
-                                isDarkWindow: state.isDarkWindow,
-                                reduceMotion: reduceMotion,
-                                onChangeBrightness: state.setKeyboardBrightness,
-                                onToggleAuto: state.setKeyboardAutoBrightness
-                            )
+                            BrightnessContent(updates: updates.row(.keyboard)) {
+                                KeyboardBacklightRow(
+                                    status: state.keyboardBacklight,
+                                    liveValue: { state.keyboardBacklight.brightness },
+                                    isDarkWindow: isDarkWindow,
+                                    reduceMotion: reduceMotion,
+                                    onChangeBrightness: state.setKeyboardBrightness,
+                                    onToggleAuto: state.setKeyboardAutoBrightness
+                                )
+                            }
                         }
                     }
                 }
@@ -1720,18 +2066,18 @@ struct SettingsView: View {
                         isOn: state.autoBrightness.enabled,
                         isEnabled: state.autoBrightness.canToggle,
                         unavailableLabel: "不支持",
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "autoBrightnessToggle",
                         onToggle: state.setAutoBrightness
                     ) {
-                        Text(state.autoBrightness.canToggle ? "根据当前环境光线自动调整内建屏幕亮度" : "当前显示器不支持自动调节亮度")
+                        Text(state.autoBrightness.canToggle ? "根据环境光自动调节亮度，优先使用内建屏幕" : "当前显示器不支持自动调节亮度")
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(state.autoBrightness.canToggle ? DSText.secondary(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
+                            .foregroundStyle(state.autoBrightness.canToggle ? DSText.secondary(isDarkWindow) : DSText.tertiary(isDarkWindow))
                             .lineLimit(1)
                     }
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "原彩显示",
@@ -1739,7 +2085,7 @@ struct SettingsView: View {
                         isOn: state.trueTone.enabled,
                         isEnabled: state.trueTone.canToggle,
                         unavailableLabel: state.trueTone.supported ? "不可用" : "不支持",
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "trueToneToggle",
                         onToggle: state.setTrueTone
@@ -1750,11 +2096,11 @@ struct SettingsView: View {
                                 : (state.trueTone.supported ? "当前显示器暂不可用" : "当前设备不支持原彩显示")
                         )
                         .font(DSFont.rowSubtitle)
-                        .foregroundStyle(state.trueTone.canToggle ? DSText.secondary(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
+                        .foregroundStyle(state.trueTone.canToggle ? DSText.secondary(isDarkWindow) : DSText.tertiary(isDarkWindow))
                         .lineLimit(1)
                     }
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "夜览",
@@ -1762,32 +2108,32 @@ struct SettingsView: View {
                         isOn: state.nightShift.enabled,
                         isEnabled: state.nightShift.canToggle,
                         unavailableLabel: "不支持",
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "nightShiftToggle",
                         onToggle: state.setNightShift
                     ) {
                         Text(state.nightShift.canToggle ? "将屏幕调为偏暖色温，减轻夜间用眼疲劳" : "当前设备不支持夜览")
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(state.nightShift.canToggle ? DSText.secondary(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
+                            .foregroundStyle(state.nightShift.canToggle ? DSText.secondary(isDarkWindow) : DSText.tertiary(isDarkWindow))
                             .lineLimit(1)
                     }
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "深色模式",
                         systemImage: "circle.lefthalf.filled",
                         isOn: state.systemDarkMode,
                         isEnabled: true,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "systemDarkModeToggle",
                         onToggle: state.setSystemDarkMode
                     ) {
-                        Text(switchingHint.value ? "正在切换系统外观…" : "切换 macOS 系统全局浅色与深色外观")
+                        Text(state.systemDarkModeSwitching ? "正在切换系统外观…" : "切换 macOS 系统全局浅色与深色外观")
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                            .foregroundStyle(DSText.secondary(isDarkWindow))
                             .lineLimit(1)
                     }
                     .help("切换 macOS 深色模式")
@@ -1805,23 +2151,23 @@ struct SettingsView: View {
                     HStack(spacing: 10) {
                         Image(systemName: state.theaterMode ? "film.fill" : "film")
                             .font(.system(size: 14, weight: .regular))
-                            .foregroundStyle(state.theaterMode ? DSAccent.blue(state.isDarkWindow) : DSText.secondary(state.isDarkWindow))
+                            .foregroundStyle(state.theaterMode ? DSAccent.blue(isDarkWindow) : DSText.secondary(isDarkWindow))
                             .frame(width: 18, alignment: .center)
                             .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text("一键观影模式")
                                 .font(DSFont.rowTitle)
-                                .foregroundStyle(DSText.primary(state.isDarkWindow))
+                                .foregroundStyle(DSText.primary(isDarkWindow))
                                 .lineLimit(1)
 
                             Text(
                                 state.theaterMode
-                                    ? "观影模式已开启 · 关闭后自动恢复开启前的 7 项设置"
-                                    : "开启深色与常亮，关闭原彩、夜览、自动亮度与背光并全屏隐藏菜单栏"
+                                    ? "观影模式已开启 · 关闭后恢复本次更改的设置"
+                                    : "联动可用的显示设置与屏幕常亮，全屏时隐藏菜单栏"
                             )
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(state.theaterMode ? DSAccent.blue(state.isDarkWindow) : DSText.secondary(state.isDarkWindow))
+                            .foregroundStyle(state.theaterMode ? DSAccent.blue(isDarkWindow) : DSText.secondary(isDarkWindow))
                             .lineLimit(1)
                         }
 
@@ -1830,7 +2176,7 @@ struct SettingsView: View {
                         TactileCapsuleToggle(
                             title: "一键观影模式",
                             isOn: state.theaterMode,
-                            isDarkWindow: state.isDarkWindow,
+                            isDarkWindow: isDarkWindow,
                             reduceMotion: reduceMotion,
                             accessibilityId: "theaterModeToggle",
                             action: state.setTheaterMode
@@ -1840,20 +2186,20 @@ struct SettingsView: View {
                     .padding(.vertical, 10)
                     .help("一键开启或退出观影模式")
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     HStack(spacing: 10) {
-                        RowIcon(systemName: "checklist", isDark: state.isDarkWindow)
+                        RowIcon(systemName: "checklist", isDark: isDarkWindow)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text("联动状态范围")
                                 .font(DSFont.rowTitle)
-                                .foregroundStyle(DSText.primary(state.isDarkWindow))
+                                .foregroundStyle(DSText.primary(isDarkWindow))
                                 .lineLimit(1)
 
                             Text("深色外观 · 关原彩与夜览 · 关自动亮度 · 键盘背光归零 · 全屏藏栏 · 屏幕常亮")
                                 .font(DSFont.rowSubtitle)
-                                .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                                .foregroundStyle(DSText.secondary(isDarkWindow))
                                 .lineLimit(1)
                         }
 
@@ -1861,36 +2207,36 @@ struct SettingsView: View {
 
                         Text(state.theaterMode ? "已备份快照" : "7 项联动")
                             .font(DSFont.caption)
-                            .foregroundStyle(state.theaterMode ? DSTint.brightness.text(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
+                            .foregroundStyle(state.theaterMode ? DSTint.brightness.text(isDarkWindow) : DSText.tertiary(isDarkWindow))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .fill(
                                         state.theaterMode
-                                            ? DSAccent.blue(state.isDarkWindow).opacity(state.isDarkWindow ? 0.18 : 0.10)
-                                            : (state.isDarkWindow ? Color.white.opacity(0.06) : Color.black.opacity(0.045))
+                                            ? DSAccent.blue(isDarkWindow).opacity(isDarkWindow ? 0.18 : 0.10)
+                                            : (isDarkWindow ? Color.white.opacity(0.06) : Color.black.opacity(0.045))
                                     )
                             )
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "播放器全屏时自动开启",
                         systemImage: "play.tv",
                         isOn: state.autoTheaterFullScreen,
                         isEnabled: true,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "autoTheaterToggle",
                         onToggle: state.setAutoTheaterFullScreen
                     ) {
                         Text("Apple TV、IINA、腾讯视频、爱奇艺等全屏时开启，退出播放器或手动关闭后恢复")
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                            .foregroundStyle(DSText.secondary(isDarkWindow))
                             .lineLimit(1)
                     }
                 }
@@ -1902,32 +2248,29 @@ struct SettingsView: View {
                 card {
                     MenuBarControlRow(
                         mode: state.menuBarVisibility,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         onSelect: state.setMenuBarVisibility
                     )
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "屏幕镜像",
                         systemImage: "rectangle.on.rectangle",
                         isOn: state.displayMirror.enabled,
                         isEnabled: state.displayMirror.canToggle,
-                        unavailableLabel: "仅单屏",
-                        isDarkWindow: state.isDarkWindow,
+                        unavailableLabel: state.displayMirrorSummary.isEmpty ? "仅单屏" : "不可用",
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "displayMirrorToggle",
                         onToggle: state.setDisplayMirror
                     ) {
-                        Text(
-                            state.displayMirror.canToggle
-                                ? (state.displayMirror.enabled ? "当前正在将主屏幕画面镜像至外接显示器" : "当前为扩展桌面，开启后可镜像同步显示")
-                                : "连接外接显示器后可切换镜像或扩展桌面"
-                        )
-                        .font(DSFont.rowSubtitle)
-                        .foregroundStyle(state.displayMirror.canToggle ? DSText.secondary(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
-                        .lineLimit(1)
+                        Text(state.mirrorExplanation)
+                            .font(DSFont.rowSubtitle)
+                            .foregroundStyle(state.displayMirror.canToggle ? DSText.secondary(isDarkWindow) : DSText.tertiary(isDarkWindow))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(state.mirrorExplanation)
                     }
                 }
             }
@@ -1941,31 +2284,24 @@ struct SettingsView: View {
 
                 card {
                     HStack(spacing: 10) {
-                        RowIcon(systemName: "eye", isDark: state.isDarkWindow)
+                        RowIcon(systemName: "eye", isDark: isDarkWindow)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text("屏幕常亮")
                                 .font(DSFont.rowTitle)
-                                .foregroundStyle(DSText.primary(state.isDarkWindow))
+                                .foregroundStyle(DSText.primary(isDarkWindow))
                                 .lineLimit(1)
 
-                            if state.awake, let since = state.awakeSince {
-                                TimelineView(.periodic(from: .now, by: 30)) { context in
-                                    let label: String = {
-                                        if let expiresAt = state.awakeExpiresAt {
-                                            return "剩余 \(KeepAwakeFormat.remaining(expiresAt.timeIntervalSince(context.date)))"
-                                        }
-                                        return "已常亮 \(KeepAwakeFormat.duration(context.date.timeIntervalSince(since)))"
-                                    }()
-                                    Text("正在阻止自动休眠 · \(label)")
-                                        .font(DSFont.rowSubtitle)
-                                        .foregroundStyle(DSAccent.blue(state.isDarkWindow))
-                                        .lineLimit(1)
-                                }
+                            if state.awake, state.awakeSince != nil {
+                                AwakeStatusText(state, surface: .settings, visible: updates.isVisible)
+                                    .equatable()
+                                    .font(DSFont.rowSubtitle)
+                                    .foregroundStyle(DSAccent.blue(isDarkWindow))
+                                    .lineLimit(1)
                             } else {
                                 Text("阻止屏幕自动变暗或进入系统睡眠")
                                     .font(DSFont.rowSubtitle)
-                                    .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                                    .foregroundStyle(DSText.secondary(isDarkWindow))
                                     .lineLimit(1)
                             }
                         }
@@ -1975,14 +2311,14 @@ struct SettingsView: View {
                         HStack(spacing: 8) {
                             DurationPopupButton(
                                 selectedDuration: state.awakeDuration,
-                                isDarkWindow: state.isDarkWindow,
+                                isDarkWindow: isDarkWindow,
                                 onSelect: state.setAwakeDuration
                             )
 
                             TactileCapsuleToggle(
                                 title: "屏幕常亮",
                                 isOn: state.awake,
-                                isDarkWindow: state.isDarkWindow,
+                                isDarkWindow: isDarkWindow,
                                 reduceMotion: reduceMotion,
                                 accessibilityId: "keepAwakeToggle",
                                 action: state.setAwake
@@ -1992,7 +2328,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "窗口快捷铺满",
@@ -2000,46 +2336,47 @@ struct SettingsView: View {
                         isOn: state.windowMaximizeEnabled,
                         isEnabled: state.ready,
                         keycaps: ["⌘", "↩"],
-                        isDarkWindow: state.isDarkWindow,
+                        shortcutSettings: state,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "windowMaximizeToggle",
                         onToggle: state.setWindowMaximizeEnabled
                     ) {
-                        Text(state.ready ? "按 Command + 回车将当前窗口铺满屏幕，再次按下恢复原尺寸" : "需要辅助功能权限后方可使用")
+                        Text(state.ready ? "铺满当前窗口，成功后显示提示并播放轻响" : state.listenerIssue)
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(state.ready ? DSText.secondary(state.isDarkWindow) : DSText.tertiary(state.isDarkWindow))
+                            .foregroundStyle(state.ready ? DSText.secondary(isDarkWindow) : DSText.tertiary(isDarkWindow))
                             .lineLimit(1)
                     }
                     .disabled(!state.ready)
-                    .help("按 ⌘↩ 将前台窗口铺满当前屏幕，再次按下恢复原窗口大小")
+                    .help(state.ready ? "按 Command + 回车铺满当前窗口，重复按下保持最大化" : state.listenerIssue)
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedActionRow(
                         title: "屏幕清洁模式",
-                        subtitle: state.ready ? "临时屏蔽按键输入并全屏纯色显示，便于擦拭屏幕与键盘" : "需要辅助功能权限后方可使用",
+                        subtitle: state.ready ? "临时屏蔽按键输入并全屏纯色显示，便于擦拭屏幕与键盘" : state.listenerIssue,
                         systemImage: "sparkles",
                         buttonTitle: "开始清洁",
                         isEnabled: state.ready,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         action: state.clean
                     )
-                    .help(state.ready ? "进入屏幕清洁模式，长按按钮退出" : "请先开启辅助功能权限")
+                    .help(state.ready ? "进入屏幕清洁模式，长按按钮退出" : state.listenerIssue)
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedActionRow(
                         title: "立即息屏",
-                        subtitle: "立即关闭显示器背光而不中断后台任务，移动鼠标或按键唤醒",
+                        subtitle: state.sleepExplanation,
                         systemImage: "moon.zzz",
                         buttonTitle: "立即息屏",
                         isEnabled: true,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         action: state.sleepDisplays
                     )
-                    .help("立即关闭显示器，移动鼠标或按键唤醒")
+                    .help(state.sleepExplanation)
                 }
             }
 
@@ -2052,7 +2389,7 @@ struct SettingsView: View {
                         systemImage: "menubar.dock.rectangle",
                         isOn: state.menuBarMode,
                         isEnabled: true,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "menuBarModeToggle",
                         onToggle: state.setMenuBarMode
@@ -2063,25 +2400,25 @@ struct SettingsView: View {
                                 : "已隐藏顶部图标，关闭窗口后将在程序坞保留图标"
                         )
                         .font(DSFont.rowSubtitle)
-                        .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                        .foregroundStyle(DSText.secondary(isDarkWindow))
                         .lineLimit(1)
                     }
 
-                    HairlineDivider(isDark: state.isDarkWindow)
+                    HairlineDivider(isDark: isDarkWindow)
 
                     GroupedToggleRow(
                         title: "登录时自动打开",
                         systemImage: "power",
                         isOn: state.startup,
                         isEnabled: true,
-                        isDarkWindow: state.isDarkWindow,
+                        isDarkWindow: isDarkWindow,
                         reduceMotion: reduceMotion,
                         accessibilityId: "startupToggle",
                         onToggle: state.setStartup
                     ) {
-                        Text("进入系统桌面后自动在后台静默启动")
+                        Text(state.startupSummary)
                             .font(DSFont.rowSubtitle)
-                            .foregroundStyle(DSText.secondary(state.isDarkWindow))
+                            .foregroundStyle(DSText.secondary(isDarkWindow))
                             .lineLimit(1)
                     }
                 }
@@ -2093,7 +2430,7 @@ struct SettingsView: View {
         HStack {
             FooterLinkButton(
                 title: "权限设置",
-                isDark: state.isDarkWindow,
+                isDark: isDarkWindow,
                 isDestructive: false,
                 action: state.permissions
             )
@@ -2103,7 +2440,7 @@ struct SettingsView: View {
 
             FooterLinkButton(
                 title: "退出屏幕助手",
-                isDark: state.isDarkWindow,
+                isDark: isDarkWindow,
                 isDestructive: true,
                 action: state.quit
             )
@@ -2118,10 +2455,12 @@ struct SettingsView: View {
             header
 
             SettingsTabBar(
-                selectedTab: $state.selectedTab,
-                isDarkWindow: state.isDarkWindow,
+                state: state,
+                selectedTab: state.selectedTab,
+                isDarkWindow: isDarkWindow,
                 reduceMotion: reduceMotion
             )
+            .equatable()
 
             if !state.ready {
                 permissionGuideCard
@@ -2131,7 +2470,7 @@ struct SettingsView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     if let notice = state.notice {
-                        InlineNotice(notice: notice, isDarkWindow: state.isDarkWindow) {
+                        InlineNotice(notice: notice, isDarkWindow: isDarkWindow) {
                             state.notice = nil
                         }
                     }
@@ -2156,34 +2495,22 @@ struct SettingsView: View {
         .padding(.horizontal, 22)
         .padding(.top, 14)
         .padding(.bottom, 16)
-        .frame(width: DSLayout.mainWindowWidth)
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: DSLayout.mainWindowWidth, maxHeight: .infinity)
         .background {
             ZStack {
                 WindowGlassBackground()
                 Color(red: 0.955, green: 0.958, blue: 0.968)
-                    .opacity(state.isDarkWindow ? 0 : (reduceTransparency ? 1 : 0.62))
+                    .opacity(isDarkWindow ? 0 : (reduceTransparency ? 1 : 0.62))
                 Color(red: 0.09, green: 0.095, blue: 0.105)
-                    .opacity(state.isDarkWindow ? (reduceTransparency ? 1 : 0.94) : 0)
+                    .opacity(isDarkWindow ? (reduceTransparency ? 1 : 0.94) : 0)
             }
             .ignoresSafeArea()
         }
-        .environment(\.colorScheme, state.isDarkWindow ? .dark : .light)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: state.isDarkWindow)
-        .task(id: state.systemDarkModeSwitching) {
-            if state.systemDarkModeSwitching {
-                try? await Task.sleep(for: .milliseconds(350))
-                if !Task.isCancelled && state.systemDarkModeSwitching {
-                    switchingHint.value = true
-                }
-            } else {
-                switchingHint.value = false
-            }
-        }
-        .task(id: state.notice?.id) {
-            guard let notice = state.notice, notice.actionURL == nil else { return }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: isDarkWindow)
+        .task(id: updates.isVisible ? state.notice?.id : nil) {
+            guard updates.isVisible, let notice = state.notice, notice.actionURL == nil else { return }
             try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled && state.notice?.id == notice.id {
+            if !Task.isCancelled && updates.isVisible && state.notice?.id == notice.id {
                 state.notice = nil
             }
         }

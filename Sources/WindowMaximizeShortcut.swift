@@ -4,6 +4,7 @@ import ApplicationServices
 struct ScreenBoundsSnapshot: Equatable {
     let frame: CGRect
     let visibleFrame: CGRect
+    var displayID: CGDirectDisplayID?
 }
 
 enum WindowMaximizeKeyCode {
@@ -31,7 +32,8 @@ enum WindowTilingMath {
         return screens.map { screen in
             ScreenBoundsSnapshot(
                 frame: cocoaRectToAX(screen.frame, primaryScreenHeight: primaryHeight),
-                visibleFrame: cocoaRectToAX(screen.visibleFrame, primaryScreenHeight: primaryHeight)
+                visibleFrame: cocoaRectToAX(screen.visibleFrame, primaryScreenHeight: primaryHeight),
+                displayID: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
             )
         }
     }
@@ -61,8 +63,10 @@ enum WindowTilingMath {
         }
     }
 
-    static func maximizedAXFrame(for windowFrame: CGRect, screens: [ScreenBoundsSnapshot]) -> CGRect? {
-        targetScreen(for: windowFrame, screens: screens)?.visibleFrame
+    static func maximizationTarget(for windowFrame: CGRect, screens: [ScreenBoundsSnapshot]) -> ScreenBoundsSnapshot? {
+        guard let screen = targetScreen(for: windowFrame, screens: screens),
+              !framesApproximatelyEqual(windowFrame, screen.visibleFrame) else { return nil }
+        return screen
     }
 
     static func framesApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 1.0) -> Bool {
@@ -72,61 +76,17 @@ enum WindowTilingMath {
             && abs(lhs.size.height - rhs.size.height) <= tolerance
     }
 
+    static func isPartialWrite(_ actual: CGRect, from original: CGRect, to goal: CGRect) -> Bool {
+        actual == CGRect(origin: goal.origin, size: original.size)
+            || actual == CGRect(origin: original.origin, size: goal.size)
+    }
+
     private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
         let clampedX = min(max(point.x, rect.minX), rect.maxX)
         let clampedY = min(max(point.y, rect.minY), rect.maxY)
         let dx = point.x - clampedX
         let dy = point.y - clampedY
         return dx * dx + dy * dy
-    }
-}
-
-struct WindowRestoreIdentity: Equatable, Hashable {
-    let pid: pid_t
-    let windowID: Int?
-    let fallbackTitle: String?
-}
-
-struct WindowRestoreRecord: Equatable {
-    let identity: WindowRestoreIdentity
-    let originalFrame: CGRect
-    let maximizedFrame: CGRect
-}
-
-final class WindowRestoreTracker {
-    private let maxEntries: Int
-    private var records: [WindowRestoreRecord] = []
-
-    init(maxEntries: Int = 16) {
-        self.maxEntries = maxEntries
-    }
-
-    func nextFrame(
-        for identity: WindowRestoreIdentity,
-        currentFrame: CGRect,
-        targetMaximizedFrame: CGRect,
-        tolerance: CGFloat = 2.0
-    ) -> CGRect {
-        if WindowTilingMath.framesApproximatelyEqual(currentFrame, targetMaximizedFrame, tolerance: tolerance),
-           let idx = records.lastIndex(where: { $0.identity == identity }),
-           !WindowTilingMath.framesApproximatelyEqual(records[idx].originalFrame, targetMaximizedFrame, tolerance: tolerance) {
-            let original = records[idx].originalFrame
-            records.remove(at: idx)
-            return original
-        }
-
-        records.removeAll { $0.identity == identity }
-        records.append(
-            WindowRestoreRecord(
-                identity: identity,
-                originalFrame: currentFrame,
-                maximizedFrame: targetMaximizedFrame
-            )
-        )
-        if records.count > maxEntries {
-            records.removeFirst(records.count - maxEntries)
-        }
-        return targetMaximizedFrame
     }
 }
 
@@ -146,13 +106,18 @@ final class WindowMaximizeHotkeyFilter {
         case consumeOnly
     }
 
-    func processKeyEvent(type: CGEventType, keyCode: Int64, flags: CGEventFlags, isAutoRepeat: Bool) -> Decision {
+    func processKeyEvent(type: CGEventType, keyCode: Int64, flags: CGEventFlags, isAutoRepeat: Bool,
+                         canStart: () -> Bool = { true }) -> Decision {
         switch type {
         case .keyDown:
             guard WindowMaximizeKeyCode.isReturnOrEnter(keyCode) else { return .passThrough }
-            guard flags.intersection(Self.relevantModifiers) == .maskCommand else { return .passThrough }
+            if isAutoRepeat {
+                return consumedKeyCodes.contains(keyCode) ? .consumeOnly : .passThrough
+            }
+            consumedKeyCodes.remove(keyCode)
+            guard flags.intersection(Self.relevantModifiers) == .maskCommand, canStart() else { return .passThrough }
             consumedKeyCodes.insert(keyCode)
-            return isAutoRepeat ? .consumeOnly : .consumeAndMaximize
+            return .consumeAndMaximize
         case .keyUp:
             guard consumedKeyCodes.remove(keyCode) != nil else { return .passThrough }
             return .consumeOnly
@@ -168,151 +133,94 @@ final class WindowMaximizeHotkeyFilter {
 
 protocol WindowAccessibilityAdapting {
     func isAccessibilityTrusted() -> Bool
-    func frontmostApplicationPID() -> pid_t?
-    func maximizeWindow(forApplicationPID pid: pid_t?, screens: [ScreenBoundsSnapshot])
+    func captureTarget(excluding applications: [String: String]) -> MaximizeTarget?
+    func maximizeWindow(_ target: MaximizeTarget, screens: [ScreenBoundsSnapshot],
+                        isCurrent: () -> Bool) -> ScreenBoundsSnapshot?
+}
+
+struct MaximizeTarget {
+    let pid: pid_t
+    let window: AXUIElement
 }
 
 final class SystemWindowAccessibilityAdapter: WindowAccessibilityAdapting {
-    private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-
-    private static let axGetWindowFn: AXUIElementGetWindowFn? = {
-        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
-              let sym = dlsym(handle, "_AXUIElementGetWindow") else {
-            return nil
-        }
-        return unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
-    }()
-
     private static let enhancedUserInterfaceAttribute = "AXEnhancedUserInterface" as CFString
     private static let fullScreenAttribute = "AXFullScreen" as CFString
-    private static let messagingTimeoutSeconds: Float = 0.5
-    private static let skippedSubroles: Set<String> = [
-        "AXSheet",
-        "AXDrawer",
-        "AXPopover"
-    ]
+    private static let messagingTimeoutSeconds: Float = 0.25
+    private static let skippedRoles: Set<String> = ["AXSheet", "AXDrawer", "AXPopover"]
 
-    private let restoreTracker = WindowRestoreTracker()
+    func isAccessibilityTrusted() -> Bool { AXIsProcessTrusted() }
 
-    func isAccessibilityTrusted() -> Bool {
-        AXIsProcessTrusted()
+    func captureTarget(excluding applications: [String: String]) -> MaximizeTarget? {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier > 0,
+              app.bundleIdentifier.map({ applications[$0] == nil }) ?? true else { return nil }
+        // Only this bounded lookup is done in the event tap. Never resolve a different
+        // main/first window later if the original focus disappears.
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(element, 0.035) == .success,
+              let window = copyElementAttribute(element, attribute: kAXFocusedWindowAttribute as CFString)
+        else { return nil }
+        return MaximizeTarget(pid: app.processIdentifier, window: window)
     }
 
-    func frontmostApplicationPID() -> pid_t? {
-        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-            return pid
-        }
-        let systemWide = AXUIElementCreateSystemWide()
-        var appRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
-              let appRef else {
-            return nil
-        }
-        var pid: pid_t = 0
-        let appElement = appRef as! AXUIElement
-        guard AXUIElementGetPid(appElement, &pid) == .success, pid > 0 else {
-            return nil
-        }
-        return pid
-    }
-
-    func maximizeWindow(forApplicationPID pid: pid_t?, screens: [ScreenBoundsSnapshot]) {
-        guard isAccessibilityTrusted(), !screens.isEmpty else { return }
-
-        guard let appElement = resolveAppElement(pid: pid) else { return }
+    func maximizeWindow(_ request: MaximizeTarget, screens: [ScreenBoundsSnapshot],
+                        isCurrent: () -> Bool) -> ScreenBoundsSnapshot? {
+        guard isCurrent(), isAccessibilityTrusted(), !screens.isEmpty,
+              let application = NSRunningApplication(processIdentifier: request.pid) else { return nil }
+        let appElement = AXUIElementCreateApplication(request.pid)
         AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
-
-        guard let windowElement = resolveTargetWindow(in: appElement) else { return }
+        let windowElement = request.window
         AXUIElementSetMessagingTimeout(windowElement, Self.messagingTimeoutSeconds)
 
-        if boolAttribute(windowElement, attribute: kAXMinimizedAttribute as CFString) == true { return }
-        if boolAttribute(windowElement, attribute: Self.fullScreenAttribute) == true { return }
+        func stillFocused() -> Bool {
+            // System-wide AXFocusedApplication can fail with cannotComplete even
+            // when the active app responds to AXFocusedWindow. Keep checking the
+            // original process and window, including across blocking AX calls.
+            guard isCurrent(), application.isActive, !application.isTerminated,
+                  let focused = copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString),
+                  CFEqual(focused, windowElement),
+                  boolAttribute(windowElement, attribute: kAXMinimizedAttribute as CFString) != true,
+                  boolAttribute(windowElement, attribute: Self.fullScreenAttribute) != true else { return false }
+            return isCurrent() && application.isActive && !application.isTerminated
+        }
+        guard stillFocused(), stringAttribute(windowElement, attribute: kAXRoleAttribute as CFString) == kAXWindowRole as String,
+              !Self.skippedRoles.contains(stringAttribute(windowElement, attribute: kAXSubroleAttribute as CFString) ?? "")
+        else { return nil }
         guard isAttributeSettable(windowElement, attribute: kAXPositionAttribute as CFString),
-              isAttributeSettable(windowElement, attribute: kAXSizeAttribute as CFString) else {
-            return
-        }
-        guard let currentFrame = readAXFrame(of: windowElement),
-              let maximizedFrame = WindowTilingMath.maximizedAXFrame(for: currentFrame, screens: screens) else {
-            return
+              isAttributeSettable(windowElement, attribute: kAXSizeAttribute as CFString),
+              let currentFrame = readAXFrame(of: windowElement),
+              let target = WindowTilingMath.maximizationTarget(for: currentFrame, screens: screens) else {
+            return nil
         }
 
-        let resolvedPID = resolvePID(for: appElement, fallback: pid)
-        let identity = resolveWindowIdentity(for: windowElement, pid: resolvedPID)
-        let destinationFrame = restoreTracker.nextFrame(
-            for: identity,
-            currentFrame: currentFrame,
-            targetMaximizedFrame: maximizedFrame
-        )
-        if WindowTilingMath.framesApproximatelyEqual(currentFrame, destinationFrame, tolerance: 1.0) {
-            return
-        }
-
-        let hadEnhancedUI = boolAttribute(appElement, attribute: Self.enhancedUserInterfaceAttribute) == true
-        if hadEnhancedUI {
-            AXUIElementSetAttributeValue(appElement, Self.enhancedUserInterfaceAttribute, kCFBooleanFalse)
-        }
+        guard stillFocused() else { return nil }
+        let changedEnhancedUI = boolAttribute(appElement, attribute: Self.enhancedUserInterfaceAttribute) == true
+            && AXUIElementSetAttributeValue(appElement, Self.enhancedUserInterfaceAttribute, kCFBooleanFalse) == .success
         defer {
-            if hadEnhancedUI {
+            if changedEnhancedUI {
                 AXUIElementSetAttributeValue(appElement, Self.enhancedUserInterfaceAttribute, kCFBooleanTrue)
             }
         }
 
-        applyAXFrame(destinationFrame, to: windowElement)
-        if let updatedFrame = readAXFrame(of: windowElement),
-           !WindowTilingMath.framesApproximatelyEqual(updatedFrame, destinationFrame, tolerance: 1.0) {
-            applyAXFrame(destinationFrame, to: windowElement)
+        var expected = currentFrame
+        let destination = target.visibleFrame
+        for attempt in 0..<2 {
+            guard stillFocused(), let before = readAXFrame(of: windowElement),
+                  WindowTilingMath.framesApproximatelyEqual(before, expected), isCurrent() else { return nil }
+            let written = applyAXFrame(destination, to: windowElement, isCurrent: stillFocused)
+            if written && attempt == 1 { Thread.sleep(forTimeInterval: 0.06) }
+            guard let updated = readAXFrame(of: windowElement), stillFocused() else { return nil }
+            if WindowTilingMath.framesApproximatelyEqual(updated, destination) { return target }
+            expected = updated
+            if !written { break }
         }
-    }
 
-    private func resolvePID(for appElement: AXUIElement, fallback: pid_t?) -> pid_t {
-        var resolved: pid_t = 0
-        if AXUIElementGetPid(appElement, &resolved) == .success, resolved > 0 {
-            return resolved
-        }
-        return fallback ?? 0
-    }
-
-    private func resolveWindowIdentity(for windowElement: AXUIElement, pid: pid_t) -> WindowRestoreIdentity {
-        if let getWindow = Self.axGetWindowFn {
-            var windowID: CGWindowID = 0
-            if getWindow(windowElement, &windowID) == .success, windowID != 0 {
-                return WindowRestoreIdentity(pid: pid, windowID: Int(windowID), fallbackTitle: nil)
-            }
-        }
-        let title = stringAttribute(windowElement, attribute: kAXTitleAttribute as CFString)
-        return WindowRestoreIdentity(pid: pid, windowID: nil, fallbackTitle: title)
-    }
-
-    private func resolveAppElement(pid: pid_t?) -> AXUIElement? {
-        if let pid {
-            return AXUIElementCreateApplication(pid)
-        }
-        let systemWide = AXUIElementCreateSystemWide()
-        var appRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
-              let appRef else {
-            return nil
-        }
-        return (appRef as! AXUIElement)
-    }
-
-    private func resolveTargetWindow(in appElement: AXUIElement) -> AXUIElement? {
-        if let focused = copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString) {
-            if let subrole = stringAttribute(focused, attribute: kAXSubroleAttribute as CFString),
-               Self.skippedSubroles.contains(subrole),
-               let main = copyElementAttribute(appElement, attribute: kAXMainWindowAttribute as CFString) {
-                return main
-            }
-            return focused
-        }
-        if let main = copyElementAttribute(appElement, attribute: kAXMainWindowAttribute as CFString) {
-            return main
-        }
-        var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let windows = windowsRef as? [AXUIElement] {
-            return windows.first
-        }
+        // Restore only a stable partial write, never a frame changed since our last observation.
+        guard expected != currentFrame, stillFocused(),
+              let actual = readAXFrame(of: windowElement), actual == expected,
+              WindowTilingMath.isPartialWrite(actual, from: currentFrame, to: destination),
+              isCurrent() else { return nil }
+        _ = applyAXFrame(currentFrame, to: windowElement, isCurrent: stillFocused)
         return nil
     }
 
@@ -367,33 +275,48 @@ final class SystemWindowAccessibilityAdapter: WindowAccessibilityAdapting {
         return CGRect(origin: origin, size: size)
     }
 
-    private func applyAXFrame(_ frame: CGRect, to windowElement: AXUIElement) {
+    private func applyAXFrame(_ frame: CGRect, to windowElement: AXUIElement, isCurrent: () -> Bool) -> Bool {
         var origin = frame.origin
-        if let posValue = AXValueCreate(.cgPoint, &origin) {
-            AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, posValue)
-        }
         var size = frame.size
-        if let sizeValue = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeValue)
-        }
+        guard let position = AXValueCreate(.cgPoint, &origin),
+              let dimensions = AXValueCreate(.cgSize, &size),
+              isCurrent(),
+              AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, position) == .success,
+              isCurrent() else { return false }
+        return AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, dimensions) == .success
     }
+}
+
+// A reset invalidates both queued operations and callbacks already returning to the UI.
+private final class WindowShortcutSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    var isActive: Bool { lock.withLock { active } }
+    func invalidate() { lock.withLock { active = false } }
 }
 
 final class WindowMaximizeShortcutController {
     static let enabledDefaultsKey = "windowMaximizeShortcutEnabled"
 
+    static let exclusionsDefaultsKey = "windowMaximizeShortcutExclusions"
+    private var session = WindowShortcutSession()
+    var exclusions: [String: String] {
+        didSet {
+            defaults.set(exclusions, forKey: Self.exclusionsDefaultsKey)
+            cancelPendingRequests()
+        }
+    }
     private let filter = WindowMaximizeHotkeyFilter()
     private let adapter: WindowAccessibilityAdapting
     private let workerQueue = DispatchQueue(label: "com.local.nativebrightness.window-maximize", qos: .userInteractive)
     private let screenProvider: () -> [ScreenBoundsSnapshot]
     private let defaults: UserDefaults
+    var onMaximized: (@MainActor (ScreenBoundsSnapshot) -> Void)?
 
     var isEnabled: Bool {
         didSet {
             defaults.set(isEnabled, forKey: Self.enabledDefaultsKey)
-            if !isEnabled {
-                reset()
-            }
+            if !isEnabled { cancelPendingRequests() }
         }
     }
 
@@ -405,6 +328,7 @@ final class WindowMaximizeShortcutController {
         self.adapter = adapter
         self.screenProvider = screenProvider
         self.defaults = defaults
+        self.exclusions = defaults.dictionary(forKey: Self.exclusionsDefaultsKey) as? [String: String] ?? [:]
         if defaults.object(forKey: Self.enabledDefaultsKey) == nil {
             self.isEnabled = true
         } else {
@@ -413,40 +337,45 @@ final class WindowMaximizeShortcutController {
     }
 
     func handleKeyEvent(type: CGEventType, event: CGEvent) -> Bool {
-        guard isEnabled else {
-            filter.reset()
-            return false
-        }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        var target: MaximizeTarget?
         let decision = filter.processKeyEvent(
             type: type,
             keyCode: keyCode,
             flags: event.flags,
-            isAutoRepeat: isAutoRepeat
-        )
+            isAutoRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        ) {
+            guard isEnabled else { return false }
+            target = adapter.captureTarget(excluding: exclusions)
+            return target != nil
+        }
         switch decision {
-        case .passThrough:
-            return false
-        case .consumeOnly:
-            return true
+        case .passThrough: return false
+        case .consumeOnly: return true
         case .consumeAndMaximize:
-            DispatchQueue.main.async { [weak self] in
-                self?.triggerMaximizeFromMainThread()
+            guard let target else { return false }
+            let current = session
+            let screens = screenProvider()
+            workerQueue.async { [weak self, adapter] in
+                guard current.isActive,
+                      let screen = adapter.maximizeWindow(target, screens: screens, isCurrent: { current.isActive })
+                else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, current.isActive, self.isEnabled else { return }
+                    self.onMaximized?(screen)
+                }
             }
             return true
         }
     }
 
-    func reset() {
-        filter.reset()
+    func cancelPendingRequests() {
+        session.invalidate()
+        session = WindowShortcutSession()
     }
 
-    private func triggerMaximizeFromMainThread() {
-        let screens = screenProvider()
-        let pid = adapter.frontmostApplicationPID()
-        workerQueue.async { [adapter] in
-            adapter.maximizeWindow(forApplicationPID: pid, screens: screens)
-        }
+    func reset() {
+        filter.reset()
+        cancelPendingRequests()
     }
 }

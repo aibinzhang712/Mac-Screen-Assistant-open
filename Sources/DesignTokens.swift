@@ -7,6 +7,24 @@ enum DSLayout {
     static let centerQuickPanelWidth: CGFloat = 740
 }
 
+/// Use a single content tree. Its ideal height sizes the panel, and when
+/// space is constrained only the controls scroll between the fixed bars.
+struct PanelScrollRegion<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity)
+    }
+}
+
 enum DSFont {
     static let appTitle = Font.system(size: 15, weight: .semibold)
     static let popoverTitle = Font.system(size: 14, weight: .semibold)

@@ -1,98 +1,7 @@
 import Cocoa
 import ApplicationServices
 import SwiftUI
-final class CleaningWindow: NSWindow {
- override var canBecomeKey: Bool { true }
- override var canBecomeMain: Bool { true }
-}
-private final class AppTheaterModeEnvironment: TheaterModeEnvironment {
- private weak var app: ScreenHelperApp?
 
- init(app: ScreenHelperApp) {
-  self.app = app
- }
-
- func syncStatesBeforeCapture() {
-  guard let app else { return }
-  app.systemDarkMode.syncFromSystem()
-  app.displayFeatures.syncFromSystem()
- }
-
- func isSystemDarkMode() -> Bool {
-  app?.systemDarkMode.isDark ?? false
- }
-
- func trueToneStatus() -> DisplayFeatureStatus {
-  app?.displayFeatures.state.trueTone ?? .unsupported
- }
-
- func autoBrightnessStatus() -> DisplayFeatureStatus {
-  app?.displayFeatures.state.autoBrightness ?? .unsupported
- }
-
- func nightShiftStatus() -> DisplayFeatureStatus {
-  app?.displayFeatures.state.nightShift ?? .unsupported
- }
-
- func keyboardBacklightStatus() -> KeyboardBacklightStatus {
-  app?.displayFeatures.state.keyboardBacklight ?? .unsupported
- }
-
- func menuBarVisibilityMode() -> MenuBarVisibilityMode {
-  app?.displayFeatures.state.menuBarVisibility ?? .alwaysShown
- }
-
- func keepAwakeSnapshot() -> (enabled: Bool, preset: TimeInterval?, remaining: TimeInterval?) {
-  guard let app else { return (false, nil, nil) }
-  let remaining = app.keepAwake.expiresAt.map { max(0, $0.timeIntervalSinceNow) }
-  return (app.keepAwake.enabled, app.state.awakeDuration, remaining)
- }
-
- func setSystemDarkMode(_ enabled: Bool) {
-  app?.systemDarkMode.setDarkMode(enabled)
- }
-
- func setTrueTone(_ enabled: Bool) {
-  app?.displayFeatures.setTrueTone(enabled)
- }
-
- func setAutoBrightness(_ enabled: Bool) {
-  app?.displayFeatures.setAutoBrightness(enabled)
- }
-
- func setNightShift(_ enabled: Bool) {
-  app?.displayFeatures.setNightShift(enabled)
- }
-
- func setKeyboardBrightness(_ value: Double) {
-  app?.displayFeatures.setKeyboardBrightness(value)
- }
-
- func setKeyboardAutoBrightness(_ enabled: Bool) {
-  app?.displayFeatures.setKeyboardAutoBrightness(enabled)
- }
-
- func setMenuBarVisibility(_ mode: MenuBarVisibilityMode) {
-  app?.applyMenuBarVisibility(mode)
- }
-
- func applyKeepAwake(enabled: Bool, preset: TimeInterval?, activeDuration: TimeInterval?) {
-  guard let app else { return }
-  app.state.awakeDuration = preset
-  UserDefaults.standard.set(preset ?? 0, forKey: "keepAwakeDuration")
-  do {
-   if enabled {
-    try app.keepAwake.start(duration: activeDuration)
-   } else {
-    app.keepAwake.stop()
-   }
-   app.syncAwakeState()
-  } catch {
-   app.syncAwakeState()
-   app.showPowerError(error.localizedDescription)
-  }
- }
-}
 final class QuickControlPanel: NSPanel {
  var onEscape: (() -> Void)?
 
@@ -112,31 +21,17 @@ final class QuickControlPanel: NSPanel {
  }
 }
 final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSPopoverDelegate {
- var cleaningWindows: [NSWindow] = []
- let cleaningState = CleaningOverlayState()
- var cleaningMouseMonitor: Any?
- var cleaningHideTimer: Timer?
- var isCursorHidden = false
- var isExitingCleaning = false
- func setCursorHidden(_ hidden: Bool) {
-  guard hidden != isCursorHidden else { return }
-  if hidden { NSCursor.hide() } else { NSCursor.unhide() }
-  isCursorHidden = hidden
- }
- func revealCleaningHUD() {
-  guard !cleaningWindows.isEmpty, !isExitingCleaning else { return }
-  cleaningHideTimer?.invalidate()
-  setCursorHidden(false)
-  cleaningState.hudVisible = true
-  let timer = Timer(timeInterval: 3, repeats: false) { [weak self] _ in
-   guard let self, !self.cleaningWindows.isEmpty, !self.isExitingCleaning else { return }
-   self.cleaningState.hudVisible = false
-   self.setCursorHidden(true)
-  }
-  RunLoop.main.add(timer, forMode: .common)
-  cleaningHideTimer = timer
- }
- var tap: CFMachPort?
+ let cleaning = CleaningSession()
+ lazy var keyboard = KeyboardMonitor(brightness: displayBrightness, maximize: windowMaximizeShortcut, cleaning: cleaning)
+ private var deferredNotice: InlineNoticeModel?
+ private var pendingMenuBarChange: DispatchWorkItem?
+ private var wakeObserver: NSObjectProtocol?
+ private var sleepObserver: NSObjectProtocol?
+ private var screensAsleep = false
+ private var shuttingDown = false
+ private var lastControlsRefresh = -Double.infinity
+ private var retirePanels: DispatchWorkItem?
+ private var resizingScheduled = false
  var timer: Timer?
  var window: NSWindow!
  var hostingView: NSHostingView<SettingsView>?
@@ -151,6 +46,7 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
  var centerPanelGlobalClickMonitor: Any?
  var centerPanelLocalClickMonitor: Any?
  var lastCenterPanelOutsideCloseAt: TimeInterval = 0
+ var darkModeSwitchingHintWorkItem: DispatchWorkItem?
  private let menuBarModeDefaultsKey = "menuBarModeEnabled"
  let state = SettingsState()
  let keepAwake = KeepAwakeController()
@@ -159,24 +55,40 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
  let displayFeatures = DisplayFeaturesController()
  let brightnessHUD = ExternalBrightnessHUDController()
  let windowMaximizeShortcut = WindowMaximizeShortcutController()
+ let windowMaximizeFeedback = WindowMaximizeFeedback()
  lazy var theaterMode = TheaterModeController(environment: AppTheaterModeEnvironment(app: self))
  lazy var playerMonitor = PlayerFullScreenMonitor(
-  isTheaterModeActive: { [weak self] in self?.theaterMode.isActive ?? false },
-  setTheaterMode: { [weak self] enabled in self?.theaterMode.setEnabled(enabled) }
+  isTheaterModeActive: { [weak self] in self?.theaterMode.hasSession ?? false },
+  setTheaterMode: { [weak self] enabled in self?.theaterMode.setEnabled(enabled, source: .automatic) }
  )
  lazy var startup = StartupManager(homeURL:FileManager.default.homeDirectoryForCurrentUser,
                                    bundleURL:Bundle.main.bundleURL,
                                    executableURL:Bundle.main.executableURL!)
- func refreshStartup() { state.startup = startup.enabled }
+ func refreshStartup() {
+  let status = startup.status
+  if state.startup != (status == .enabled) { state.startup = status == .enabled }
+  if state.startupSummary != status.detail { state.startupSummary = status.detail }
+ }
  func toggleStartup(_ enabled: Bool) {
   do { try startup.setEnabled(enabled); refreshStartup() }
   catch { refreshStartup(); showStartupError(error.localizedDescription) }
  }
  func showNotice(_ notice: InlineNoticeModel) {
-  if window?.isVisible != true {
-   showWindow()
+  guard state.settingsUpdates.isVisible, window?.isVisible == true, !cleaning.isActive else {
+   // A timer or background recovery must never activate the app.
+   if notice.kind != .info || deferredNotice == nil {
+    deferredNotice = notice
+    statusItem?.button?.toolTip = notice.title + " · " + notice.message
+   }
+   return
   }
-  state.notice = notice
+  if notice.kind != .info || state.notice == nil { state.notice = notice }
+ }
+ func presentDeferredNotice() {
+  guard !cleaning.isActive, state.settingsUpdates.isVisible, window?.isVisible == true, let notice = deferredNotice else { return }
+  deferredNotice = nil
+  statusItem?.button?.toolTip = "屏幕助手（左键快速调节，右键菜单）"
+  showNotice(notice)
  }
  func showStartupError(_ message: String) {
   showNotice(
@@ -213,201 +125,6 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
  }
  @objc func openSettings() { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!) }
- func installMenu() {
-  let menu = NSMenu()
-  let appItem = NSMenuItem()
-  let appMenu = NSMenu(title:"屏幕助手")
-  let quit = NSMenuItem(title:"退出屏幕助手", action:#selector(exitApp), keyEquivalent:"q")
-  quit.target = self
-  appMenu.addItem(quit); appItem.submenu = appMenu; menu.addItem(appItem)
-
-  let featuresItem = NSMenuItem()
-  let featuresMenu = NSMenu(title:"功能")
-  let theaterModeItem = NSMenuItem(title:"一键观影模式", action:#selector(toggleTheaterModeFromMenu), keyEquivalent:"")
-  theaterModeItem.target = self
-  let toggleAwakeItem = NSMenuItem(title:"屏幕常亮", action:#selector(toggleAwakeFromMenu), keyEquivalent:"")
-  toggleAwakeItem.target = self
-  let startCleaningItem = NSMenuItem(title:"开始屏幕清洁", action:#selector(startCleaning), keyEquivalent:"")
-  startCleaningItem.target = self
-  featuresMenu.addItem(theaterModeItem)
-  featuresMenu.addItem(.separator())
-  featuresMenu.addItem(toggleAwakeItem)
-  featuresMenu.addItem(startCleaningItem)
-  featuresItem.submenu = featuresMenu
-  menu.addItem(featuresItem)
-
-  let appearanceItem = NSMenuItem()
-  let appearanceMenu = NSMenu(title:"外观")
-  let toggleSystemDark = NSMenuItem(title:"深色模式", action:#selector(toggleSystemDarkModeFromMenu), keyEquivalent:"")
-  toggleSystemDark.target = self
-  let menuBarSubmenuItem = NSMenuItem(title:"顶部菜单栏", action:nil, keyEquivalent:"")
-  menuBarSubmenuItem.submenu = makeMenuBarVisibilitySubmenu()
-  appearanceMenu.addItem(toggleSystemDark)
-  appearanceMenu.addItem(menuBarSubmenuItem)
-  appearanceItem.submenu = appearanceMenu
-  menu.addItem(appearanceItem)
-
-  let windowItem = NSMenuItem()
-  let windowMenu = NSMenu(title:"窗口")
-  let openMain = NSMenuItem(title:"打开主窗口", action:#selector(openMainWindowFromStatusMenu), keyEquivalent:"")
-  openMain.target = self
-  let minimize = NSMenuItem(title:"最小化", action:#selector(NSWindow.performMiniaturize(_:)), keyEquivalent:"m")
-  let close = NSMenuItem(title:"关闭窗口", action:#selector(closeSettingsWindow), keyEquivalent:"w")
-  close.target = self
-  windowMenu.addItem(openMain)
-  windowMenu.addItem(.separator())
-  windowMenu.addItem(minimize)
-  windowMenu.addItem(close)
-  windowItem.submenu = windowMenu
-  menu.addItem(windowItem)
-  NSApp.mainMenu = menu
- }
- @objc func closeSettingsWindow() {
-  guard cleaningWindows.isEmpty else { return }
-  window.performClose(nil)
- }
- @objc func toggleTheaterModeFromMenu() {
-  guard cleaningWindows.isEmpty else { return }
-  theaterMode.toggle()
- }
- @objc func toggleAwakeFromMenu() {
-  guard cleaningWindows.isEmpty else { return }
-  toggleAwake(!state.awake)
- }
- @objc func toggleSystemDarkModeFromMenu() {
-  guard cleaningWindows.isEmpty else { return }
-  systemDarkMode.setDarkMode(!systemDarkMode.isDark)
- }
- @objc func toggleAutoBrightnessFromMenu() {
-  guard cleaningWindows.isEmpty, displayFeatures.state.autoBrightness.canToggle else { return }
-  displayFeatures.setAutoBrightness(!displayFeatures.state.autoBrightness.enabled)
- }
- @objc func toggleTrueToneFromMenu() {
-  guard cleaningWindows.isEmpty, displayFeatures.state.trueTone.canToggle else { return }
-  displayFeatures.setTrueTone(!displayFeatures.state.trueTone.enabled)
- }
- @objc func toggleNightShiftFromMenu() {
-  guard cleaningWindows.isEmpty, displayFeatures.state.nightShift.canToggle else { return }
-  displayFeatures.setNightShift(!displayFeatures.state.nightShift.enabled)
- }
- @objc func toggleDisplayMirrorFromMenu() {
-  guard cleaningWindows.isEmpty, displayFeatures.state.displayMirror.canToggle else { return }
-  displayFeatures.setDisplayMirror(!displayFeatures.state.displayMirror.enabled)
- }
- @objc func selectMenuBarVisibilityFromMenu(_ sender: NSMenuItem) {
-  guard cleaningWindows.isEmpty, let mode = MenuBarVisibilityMode(rawValue: sender.tag) else { return }
-  state.setMenuBarVisibility(mode)
- }
- @objc func toggleMenuBarAutoHideFromMenu() {
-  guard cleaningWindows.isEmpty else { return }
-  let next: MenuBarVisibilityMode = displayFeatures.state.menuBarVisibility == .alwaysHidden ? .alwaysShown : .alwaysHidden
-  state.setMenuBarVisibility(next)
- }
- func makeMenuBarVisibilitySubmenu() -> NSMenu {
-  let submenu = NSMenu(title: "顶部菜单栏")
-  let modes: [(String, MenuBarVisibilityMode)] = [
-   ("常驻显示", .alwaysShown),
-   ("仅全屏时隐藏", .fullScreenOnly),
-   ("自动隐藏", .alwaysHidden)
-  ]
-  for (title, mode) in modes {
-   let item = NSMenuItem(title: title, action: #selector(selectMenuBarVisibilityFromMenu(_:)), keyEquivalent: "")
-   item.target = self
-   item.tag = mode.rawValue
-   submenu.addItem(item)
-  }
-  submenu.addItem(.separator())
-  let quickToggle = NSMenuItem(title: "快速切换自动隐藏", action: #selector(toggleMenuBarAutoHideFromMenu), keyEquivalent: "")
-  quickToggle.target = self
-  submenu.addItem(quickToggle)
-  return submenu
- }
- @objc func sleepDisplaysFromMenu() {
-  guard cleaningWindows.isEmpty else { return }
-  closePopover()
-  DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
-   self?.displayFeatures.sleepDisplays()
-  }
- }
- @objc func openMainWindowFromStatusMenu() {
-  closePopover()
-  showWindow()
- }
- @objc func handleStatusItemClick(_ sender: AnyObject?) {
-  guard let event = NSApp.currentEvent else {
-   togglePopover()
-   return
-  }
-  let isRightOrControlClick = event.type == .rightMouseUp
-   || (event.type == .leftMouseUp && event.modifierFlags.contains(.control))
-  if isRightOrControlClick {
-   showStatusItemContextMenu()
-  } else {
-   togglePopover()
-  }
- }
- func showStatusItemContextMenu() {
-  guard let statusItem, let button = statusItem.button else { return }
-  closePopover()
-  let menu = NSMenu()
-  let openItem = NSMenuItem(title: "打开主窗口", action: #selector(openMainWindowFromStatusMenu), keyEquivalent: "")
-  openItem.target = self
-  menu.addItem(openItem)
-  menu.addItem(.separator())
-
-  let theaterItem = NSMenuItem(title: "一键观影模式", action: #selector(toggleTheaterModeFromMenu), keyEquivalent: "")
-  theaterItem.target = self
-  menu.addItem(theaterItem)
-  menu.addItem(.separator())
-
-  let autoBrightnessItem = NSMenuItem(title: "自动亮度调节", action: #selector(toggleAutoBrightnessFromMenu), keyEquivalent: "")
-  autoBrightnessItem.target = self
-  menu.addItem(autoBrightnessItem)
-
-  let trueToneItem = NSMenuItem(title: "原彩显示", action: #selector(toggleTrueToneFromMenu), keyEquivalent: "")
-  trueToneItem.target = self
-  menu.addItem(trueToneItem)
-
-  let nightShiftItem = NSMenuItem(title: "夜览", action: #selector(toggleNightShiftFromMenu), keyEquivalent: "")
-  nightShiftItem.target = self
-  menu.addItem(nightShiftItem)
-
-  let mirrorItem = NSMenuItem(title: "屏幕镜像", action: #selector(toggleDisplayMirrorFromMenu), keyEquivalent: "")
-  mirrorItem.target = self
-  menu.addItem(mirrorItem)
-
-  let awakeItem = NSMenuItem(title: "屏幕常亮", action: #selector(toggleAwakeFromMenu), keyEquivalent: "")
-  awakeItem.target = self
-  menu.addItem(awakeItem)
-
-  let darkItem = NSMenuItem(title: "深色模式", action: #selector(toggleSystemDarkModeFromMenu), keyEquivalent: "")
-  darkItem.target = self
-  menu.addItem(darkItem)
-
-  let menuBarVisibilityItem = NSMenuItem(title: "顶部菜单栏", action: nil, keyEquivalent: "")
-  menuBarVisibilityItem.submenu = makeMenuBarVisibilitySubmenu()
-  menu.addItem(menuBarVisibilityItem)
-
-  menu.addItem(.separator())
-
-  let cleanItem = NSMenuItem(title: "开始屏幕清洁", action: #selector(startCleaning), keyEquivalent: "")
-  cleanItem.target = self
-  menu.addItem(cleanItem)
-
-  let sleepItem = NSMenuItem(title: "立即息屏", action: #selector(sleepDisplaysFromMenu), keyEquivalent: "")
-  sleepItem.target = self
-  menu.addItem(sleepItem)
-
-  menu.addItem(.separator())
-
-  let quitItem = NSMenuItem(title: "退出屏幕助手", action: #selector(exitApp), keyEquivalent: "q")
-  quitItem.target = self
-  menu.addItem(quitItem)
-
-  statusItem.menu = menu
-  button.performClick(nil)
-  statusItem.menu = nil
- }
  func setMenuBarMode(_ enabled: Bool, save: Bool = true) {
   state.menuBarMode = enabled
   if save {
@@ -421,7 +138,7 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
      button.target = self
      button.action = #selector(handleStatusItemClick(_:))
      button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-     button.toolTip = "屏幕助手（左键快速调节，右键菜单）"
+     button.toolTip = deferredNotice.map { $0.title + " · " + $0.message } ?? "屏幕助手（左键快速调节，右键菜单）"
     }
     statusItem = item
    }
@@ -436,14 +153,11 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
  }
  func syncPopoverAppearance() {
-  let appearance = NSAppearance(named: state.isDarkWindow ? .darkAqua : .aqua)
+  let appearance = state.appAppearance.windowAppearance
   popover?.appearance = appearance
   popoverHostingController?.view.appearance = appearance
   centerQuickPanel?.appearance = appearance
   centerQuickPanelHostingController?.view.appearance = appearance
-  if centerQuickPanel?.isVisible == true {
-   centerQuickPanel?.invalidateShadow()
-  }
  }
  func ensurePopover() -> NSPopover {
   if let popover { return popover }
@@ -460,12 +174,14 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
  }
  func updatePopoverSize() {
   guard let popover, let hosting = popoverHostingController else { return }
+  let visible = (statusItem?.button?.window?.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
+  let width = min(DSLayout.popoverWidth, max(1, floor(visible.width - 24)))
+  let limit = min(visible.height, max(240, floor(visible.height - 24)))
+  if hosting.rootView.panelWidth != width || hosting.rootView.maxPanelHeight != limit {
+   hosting.rootView = MenuBarPopoverView(state: state, panelWidth: width, maxPanelHeight: limit)
+  }
   hosting.view.layoutSubtreeIfNeeded()
-  let fitting = hosting.view.fittingSize
-  let screenHeight = (statusItem?.button?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
-  let maxPopoverHeight = max(320, floor(screenHeight - 24))
-  let width = DSLayout.popoverWidth
-  let height = min(max(240, ceil(fitting.height)), maxPopoverHeight)
+  let height = min(max(240, ceil(hosting.view.fittingSize.height)), limit)
   popover.contentSize = NSSize(width: width, height: height)
  }
  func togglePopover() {
@@ -476,12 +192,10 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
  }
  func showPopover() {
-  guard cleaningWindows.isEmpty, let button = statusItem?.button else { return }
+  guard !cleaning.isActive, let button = statusItem?.button else { return }
   closeCenterQuickPanel()
-  check()
-  systemDarkMode.syncFromSystem()
-  displayBrightness.syncNativeBrightnesses()
-  displayFeatures.syncFromSystem()
+  setSurface(.popover, visible: true)
+  refreshVisibleControls()
   let pop = ensurePopover()
   syncPopoverAppearance()
   updatePopoverSize()
@@ -489,6 +203,7 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
    NSApp.activate(ignoringOtherApps: true)
   }
   pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+  guard pop.isShown else { setSurface(.popover, visible: false); return }
   if let popWindow = pop.contentViewController?.view.window {
    popWindow.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
    popWindow.level = .popUpMenu
@@ -544,16 +259,18 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
  }
  func updateCenterQuickPanelFrame() {
   guard let panel = centerQuickPanel, let hosting = centerQuickPanelHostingController else { return }
-  hosting.view.layoutSubtreeIfNeeded()
-  let fitting = hosting.view.fittingSize
   let mouseLocation = NSEvent.mouseLocation
-  let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
+  let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
    ?? NSScreen.main
    ?? NSScreen.screens.first
   let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 64, width: 1440, height: 860)
-  let maxPanelHeight = max(300, floor(visibleFrame.height - 48))
-  let width = min(DSLayout.centerQuickPanelWidth, max(480, floor(visibleFrame.width - 48)))
-  let height = min(max(240, ceil(fitting.height)), maxPanelHeight)
+  let maxPanelHeight = min(visibleFrame.height, max(240, floor(visibleFrame.height - 48)))
+  let width = min(DSLayout.centerQuickPanelWidth, max(1, floor(visibleFrame.width - 48)))
+  if hosting.rootView.panelWidth != width || hosting.rootView.maxPanelHeight != maxPanelHeight {
+   hosting.rootView = CenteredQuickControlSurfaceView(state: state, panelWidth: width, maxPanelHeight: maxPanelHeight)
+  }
+  hosting.view.layoutSubtreeIfNeeded()
+  let height = min(max(240, ceil(hosting.view.fittingSize.height)), maxPanelHeight)
   let originX = round(visibleFrame.minX + (visibleFrame.width - width) * 0.5)
   let originY = round(visibleFrame.minY + (visibleFrame.height - height) * 0.5)
   let frame = NSRect(x: originX, y: originY, width: width, height: height)
@@ -573,14 +290,12 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   showCenterQuickPanel()
  }
  func showCenterQuickPanel() {
-  guard cleaningWindows.isEmpty else { return }
+  guard !cleaning.isActive else { return }
   guard window != nil else { foregroundRequested = true; return }
   lastCenterPanelOutsideCloseAt = 0
   closeStatusBarPopover()
-  check()
-  systemDarkMode.syncFromSystem()
-  displayBrightness.syncNativeBrightnesses()
-  displayFeatures.syncFromSystem()
+  setSurface(.desktop, visible: true)
+  refreshVisibleControls()
   let panel = ensureCenterQuickPanel()
   syncPopoverAppearance()
   updateCenterQuickPanelFrame()
@@ -630,6 +345,7 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
    }
    panel.orderOut(nil)
   }
+  if state.desktopUpdates.isVisible { setSurface(.desktop, visible: false) }
  }
  func closePopover() {
   closeStatusBarPopover()
@@ -642,60 +358,107 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
  }
  func popoverDidClose(_ notification: Notification) {
+  guard let closed = notification.object as? NSPopover, closed === popover, !closed.isShown else { return }
+  setSurface(.popover, visible: false)
   if let monitor = popoverOutsideClickMonitor {
    NSEvent.removeMonitor(monitor)
    popoverOutsideClickMonitor = nil
   }
  }
- func validateMenuItem(_ menuItem:NSMenuItem) -> Bool {
-  switch menuItem.action {
-  case #selector(toggleTheaterModeFromMenu):
-   menuItem.state = state.theaterMode ? .on : .off
-   return cleaningWindows.isEmpty
-  case #selector(toggleAwakeFromMenu):
-   menuItem.state = state.awake ? .on : .off
-   return cleaningWindows.isEmpty
-  case #selector(toggleAutoBrightnessFromMenu):
-   menuItem.state = displayFeatures.state.autoBrightness.enabled ? .on : .off
-   return cleaningWindows.isEmpty && displayFeatures.state.autoBrightness.canToggle
-  case #selector(toggleTrueToneFromMenu):
-   menuItem.state = displayFeatures.state.trueTone.enabled ? .on : .off
-   return cleaningWindows.isEmpty && displayFeatures.state.trueTone.canToggle
-  case #selector(toggleNightShiftFromMenu):
-   menuItem.state = displayFeatures.state.nightShift.enabled ? .on : .off
-   return cleaningWindows.isEmpty && displayFeatures.state.nightShift.canToggle
-  case #selector(toggleDisplayMirrorFromMenu):
-   menuItem.state = displayFeatures.state.displayMirror.enabled ? .on : .off
-   return cleaningWindows.isEmpty && displayFeatures.state.displayMirror.canToggle
-  case #selector(selectMenuBarVisibilityFromMenu(_:)):
-   menuItem.state = (displayFeatures.state.menuBarVisibility.rawValue == menuItem.tag) ? .on : .off
-   return cleaningWindows.isEmpty
-  case #selector(toggleMenuBarAutoHideFromMenu):
-   menuItem.state = displayFeatures.state.menuBarVisibility == .alwaysHidden ? .on : .off
-   return cleaningWindows.isEmpty
-  case #selector(sleepDisplaysFromMenu):
-   return cleaningWindows.isEmpty
-  case #selector(startCleaning):
-   return state.ready && cleaningWindows.isEmpty
-  case #selector(closeSettingsWindow):
-   return window?.isVisible == true && cleaningWindows.isEmpty
-  case #selector(toggleSystemDarkModeFromMenu):
-   menuItem.state = systemDarkMode.isDark ? .on : .off
-   return cleaningWindows.isEmpty
-  default:
-   return true
+ func applicationDidChangeScreenParameters(_ notification: Notification) {
+  // The usable frame may change without a display being added or removed.
+  schedulePanelLayout()
+ }
+ func windowDidChangeScreen(_ notification: Notification) {
+  guard notification.object as? NSWindow === window else { return }
+  schedulePanelLayout()
+ }
+ func schedulePanelLayout() {
+  guard !resizingScheduled else { return }
+  resizingScheduled = true
+  DispatchQueue.main.async { [weak self] in
+   guard let self else { return }
+   self.resizingScheduled = false
+   self.configureMainWindowFrame(recenter: false)
+   if self.popover?.isShown == true { self.updatePopoverSize() }
+   if self.centerQuickPanel?.isVisible == true { self.updateCenterQuickPanelFrame() }
   }
  }
- func applyAppAppearance(_ mode: AppAppearanceMode, save: Bool = true) {
-  state.appAppearance = mode
-  window.appearance = mode.windowAppearance
-  syncPopoverAppearance()
-  if save { mode.save() }
+
+ private var controlsVisible: Bool {
+  state.settingsUpdates.isVisible || state.desktopUpdates.isVisible || state.popoverUpdates.isVisible
+ }
+
+ private func setSurface(_ surface: SettingsState.Surface, visible: Bool) {
+  state.setVisible(surface, visible)
+  updateRefreshTimer()
+  // Keep quick reopens warm, then drop only hidden transient panels. The
+  // settings host keeps its scroll position and the model owns the selected tab.
+  guard !shuttingDown, !visible, surface != .settings,
+        centerQuickPanel != nil || popover != nil else { return }
+  retirePanels?.cancel()
+  let work = DispatchWorkItem { [weak self] in
+   guard let self else { return }
+   self.retirePanels = nil
+   if !self.state.desktopUpdates.isVisible, self.centerQuickPanel?.isVisible != true {
+    self.centerQuickPanel?.contentViewController = nil
+    self.centerQuickPanel?.delegate = nil
+    self.centerQuickPanel?.close()
+    self.centerQuickPanel = nil
+    self.centerQuickPanelHostingController = nil
+   }
+   if !self.state.popoverUpdates.isVisible, self.popover?.isShown != true {
+    self.popover?.delegate = nil
+    self.popover?.contentViewController = nil
+    self.popover = nil
+    self.popoverHostingController = nil
+   }
+  }
+  retirePanels = work
+  DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+ }
+
+ // Tap disable notifications, explicit rechecks, activation and wake stay immediate.
+ // Keep a slower safety check when no control is visible. Cleaning always takes priority.
+ private func updateRefreshTimer() {
+  guard !shuttingDown, window != nil else { return }
+  if screensAsleep && !cleaning.isActive {
+   timer?.invalidate()
+   timer = nil
+   return
+  }
+  let interval: TimeInterval = (controlsVisible || cleaning.isActive) ? 3 : (state.ready ? 30 : 10)
+  if timer?.isValid == true, timer?.timeInterval == interval { return }
+  timer?.invalidate()
+  let task = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+   guard let self else { return }
+   self.check()
+   if self.controlsVisible && !self.cleaning.isActive && !self.screensAsleep {
+    self.displayFeatures.syncFromSystem()
+   }
+  }
+  task.fireDate = Date().addingTimeInterval(interval)
+  task.tolerance = interval * 0.15
+  RunLoop.main.add(task, forMode: .common)
+  timer = task
+ }
+
+ func refreshVisibleControls(force: Bool = false) {
+  // Opening a panel can also cause didBecomeActive and didBecomeKey in the same turn.
+  let now = ProcessInfo.processInfo.systemUptime
+  guard force || now - lastControlsRefresh > 0.15 else { return }
+  lastControlsRefresh = now
+  check()
+  systemDarkMode.syncFromSystem()
+  displayBrightness.syncNativeBrightnesses()
+  displayBrightness.refreshExternalBrightnesses()
+  displayFeatures.syncFromSystem()
  }
  func applicationDidFinishLaunching(_ n:Notification) {
   AppIcon.apply()
   installMenu()
   window=NSWindow(contentRect:NSRect(x:0,y:0,width:DSLayout.mainWindowWidth,height:620),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
+  state.settingsWindow = window
   window.title="屏幕助手"
   window.titleVisibility = .hidden
   window.titlebarAppearsTransparent=true
@@ -703,42 +466,60 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   window.isOpaque=false; window.backgroundColor = .clear
   window.isReleasedWhenClosed=false; window.delegate=self
   state.systemDarkMode = systemDarkMode.isDark
-  UserDefaults.standard.removeObject(forKey: AppAppearanceMode.defaultsKey)
-  applyAppAppearance(.system, save: false)
+  AppAppearanceMode.migrateLegacyPreference()
+  keyboard.onStatus = { [weak self] status in
+   guard let self else { return }
+   self.state.permissionGranted = status != .unauthorized
+   self.state.ready = status == .ready
+   self.state.status = status.message
+   self.updateRefreshTimer()
+   self.schedulePanelLayout()
+  }
+  cleaning.onEnded = { [weak self] in
+   self?.keyboard.resetKeys()
+   self?.updateRefreshTimer()
+   self?.presentDeferredNotice()
+  }
   systemDarkMode.startObservingAppAppearance(NSApp)
   systemDarkMode.onChange = { [weak self] dark in
-   self?.state.systemDarkMode = dark
-   self?.syncPopoverAppearance()
+   guard let self else { return }
+   self.state.systemDarkMode = dark
   }
-  systemDarkMode.onSwitchingChange = { [weak self] switching in self?.state.systemDarkModeSwitching = switching }
+  systemDarkMode.onSwitchingChange = { [weak self] switching in
+   guard let self else { return }
+   self.darkModeSwitchingHintWorkItem?.cancel()
+   self.darkModeSwitchingHintWorkItem = nil
+   if switching {
+    let workItem = DispatchWorkItem { [weak self] in
+     guard let self, self.systemDarkMode.isSwitching else { return }
+     self.state.systemDarkModeSwitching = true
+    }
+    self.darkModeSwitchingHintWorkItem = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+   } else if self.state.systemDarkModeSwitching {
+    self.state.systemDarkModeSwitching = false
+   }
+  }
   systemDarkMode.onError = { [weak self] error in self?.showSystemDarkModeError(error) }
-  state.setSystemDarkMode = { [weak self] enabled in self?.systemDarkMode.setDarkMode(enabled) }
+  state.setSystemDarkMode = { [weak self] enabled in self?.theaterMode.noteUserChange(.appearance); self?.systemDarkMode.setDarkMode(enabled) }
   state.autoBrightness = displayFeatures.state.autoBrightness
   state.trueTone = displayFeatures.state.trueTone
   state.nightShift = displayFeatures.state.nightShift
   state.displayMirror = displayFeatures.state.displayMirror
+  state.displayMirrorSummary = displayFeatures.state.displayMirrorSummary
   state.menuBarVisibility = displayFeatures.state.menuBarVisibility
   state.keyboardBacklight = displayFeatures.state.keyboardBacklight
   displayFeatures.onChange = { [weak self] features in
    guard let self else { return }
    let keyboardSupportChanged = self.state.keyboardBacklight.supported != features.keyboardBacklight.supported
-   self.state.autoBrightness = features.autoBrightness
-   self.state.trueTone = features.trueTone
-   self.state.nightShift = features.nightShift
-   self.state.displayMirror = features.displayMirror
-   self.state.menuBarVisibility = features.menuBarVisibility
-   self.state.keyboardBacklight = features.keyboardBacklight
-   if keyboardSupportChanged {
-    DispatchQueue.main.async { [weak self] in
-     self?.configureMainWindowFrame(recenter: false)
-     if self?.popover?.isShown == true {
-      self?.updatePopoverSize()
-     }
-     if self?.centerQuickPanel?.isVisible == true {
-      self?.updateCenterQuickPanelFrame()
-     }
-    }
-   }
+   if self.state.autoBrightness != features.autoBrightness { self.state.autoBrightness = features.autoBrightness }
+   if self.state.trueTone != features.trueTone { self.state.trueTone = features.trueTone }
+   if self.state.nightShift != features.nightShift { self.state.nightShift = features.nightShift }
+   if self.state.displayMirror != features.displayMirror { self.state.displayMirror = features.displayMirror }
+   if self.state.displayMirrorSummary != features.displayMirrorSummary { self.state.displayMirrorSummary = features.displayMirrorSummary }
+   if self.state.menuBarVisibility != features.menuBarVisibility { self.state.menuBarVisibility = features.menuBarVisibility }
+   if self.state.keyboardBacklight != features.keyboardBacklight { self.state.keyboardBacklight = features.keyboardBacklight }
+   if keyboardSupportChanged { self.schedulePanelLayout() }
   }
   displayFeatures.onError = { [weak self] title, message in
    self?.showNotice(
@@ -750,15 +531,16 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     )
    )
   }
-  state.setAutoBrightness = { [weak self] enabled in self?.displayFeatures.setAutoBrightness(enabled) }
-  state.setTrueTone = { [weak self] enabled in self?.displayFeatures.setTrueTone(enabled) }
-  state.setNightShift = { [weak self] enabled in self?.displayFeatures.setNightShift(enabled) }
+  state.setAutoBrightness = { [weak self] enabled in self?.theaterMode.noteUserChange(.autoBrightness); self?.displayFeatures.setAutoBrightness(enabled) }
+  state.setTrueTone = { [weak self] enabled in self?.theaterMode.noteUserChange(.trueTone); self?.displayFeatures.setTrueTone(enabled) }
+  state.setNightShift = { [weak self] enabled in self?.theaterMode.noteUserChange(.nightShift); self?.displayFeatures.setNightShift(enabled) }
   state.setDisplayMirror = { [weak self] enabled in self?.displayFeatures.setDisplayMirror(enabled) }
   state.setMenuBarVisibility = { [weak self] mode in
+   self?.theaterMode.noteUserChange(.menuBar)
    self?.applyMenuBarVisibility(mode)
   }
-  state.setKeyboardBrightness = { [weak self] value in self?.displayFeatures.setKeyboardBrightness(value) }
-  state.setKeyboardAutoBrightness = { [weak self] enabled in self?.displayFeatures.setKeyboardAutoBrightness(enabled) }
+  state.setKeyboardBrightness = { [weak self] value in self?.theaterMode.noteUserChange(.keyboard); self?.displayFeatures.setKeyboardBrightness(value) }
+  state.setKeyboardAutoBrightness = { [weak self] enabled in self?.theaterMode.noteUserChange(.keyboard); self?.displayFeatures.setKeyboardAutoBrightness(enabled) }
   state.sleepDisplays = { [weak self] in
    self?.closePopover()
    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
@@ -769,7 +551,15 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   state.theaterMode = theaterMode.isActive
   theaterMode.onChange = { [weak self] active in
    self?.state.theaterMode = active
+   if !active, self?.theaterMode.hasSession == false {
+    DispatchQueue.main.async { [weak self] in self?.playerMonitor.evaluateNow() }
+   }
+  }
+  theaterMode.onManualChange = { [weak self] active in
    self?.playerMonitor.notifyTheaterModeManuallyChanged(isActive: active)
+  }
+  theaterMode.onNotice = { [weak self] message in
+   self?.showNotice(InlineNoticeModel(kind: .warning, title: "观影模式", message: message, placement: .screen))
   }
   state.setTheaterMode = { [weak self] enabled in self?.theaterMode.setEnabled(enabled) }
   state.autoTheaterFullScreen = playerMonitor.isEnabled
@@ -779,40 +569,44 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
    self.state.autoTheaterFullScreen = enabled
   }
   state.windowMaximizeEnabled = windowMaximizeShortcut.isEnabled
+  state.windowMaximizeExclusions = windowMaximizeShortcut.exclusions
+  state.setWindowMaximizeExclusions = { [weak self] values in
+   self?.windowMaximizeShortcut.exclusions = values
+   self?.state.windowMaximizeExclusions = values
+  }
+  windowMaximizeShortcut.onMaximized = { [weak self] screen in
+   guard let self, !self.cleaning.isActive, self.state.ready else { return }
+   self.windowMaximizeFeedback.show(on: screen)
+  }
   state.setWindowMaximizeEnabled = { [weak self] enabled in
    guard let self else { return }
    self.windowMaximizeShortcut.isEnabled = enabled
    self.state.windowMaximizeEnabled = enabled
+   if !enabled { self.windowMaximizeFeedback.hideImmediately() }
   }
   state.openMainWindow = { [weak self] in self?.closePopover(); self?.showWindow() }
-  state.setAwake = { [weak self] enabled in self?.toggleAwake(enabled) }
-  state.setAwakeDuration = { [weak self] duration in self?.setAwakeDuration(duration) }
-  state.activateAwakeWithDuration = { [weak self] duration in self?.activateAwakeWithDuration(duration) }
+  state.setAwake = { [weak self] enabled in self?.theaterMode.noteUserChange(.awake); self?.toggleAwake(enabled) }
+  state.setAwakeDuration = { [weak self] duration in self?.theaterMode.noteUserChange(.awake); self?.setAwakeDuration(duration) }
+  state.activateAwakeWithDuration = { [weak self] duration in self?.theaterMode.noteUserChange(.awake); self?.activateAwakeWithDuration(duration) }
   state.setStartup = { [weak self] enabled in self?.toggleStartup(enabled) }
   state.setDisplayBrightness = { [weak self] id, value in self?.displayBrightness.setBrightness(for: id, value: value) }
-  state.refreshDisplays = { [weak self] in self?.displayBrightness.refreshDisplays() }
   state.clean = { [weak self] in self?.closePopover(); self?.startCleaning() }
   state.permissions = { [weak self] in self?.closePopover(); self?.openSettings() }
-  state.recheck = { [weak self] in self?.check() }
+  state.recheck = { [weak self] in self?.keyboard.refresh(userRequested: true) }
   state.quit = { [weak self] in self?.exitApp() }
   displayBrightness.onDisplaysChanged = { [weak self] items in
+   if self?.state.displays != items { self?.state.displays = items }
+  }
+  displayBrightness.onError = displayFeatures.onError
+  displayBrightness.onTopologyChanged = { [weak self] in
    guard let self else { return }
-   let countChanged = self.state.displays.count != items.count
-   self.state.displays = items
+   self.windowMaximizeShortcut.cancelPendingRequests()
+   self.cleaning.screensChanged()
    self.displayFeatures.syncFromSystem()
-   if countChanged {
-    DispatchQueue.main.async { [weak self] in
-     self?.configureMainWindowFrame(recenter: false)
-     if self?.popover?.isShown == true {
-      self?.updatePopoverSize()
-     }
-     if self?.centerQuickPanel?.isVisible == true {
-      self?.updateCenterQuickPanelFrame()
-     }
-    }
-   }
+   self.schedulePanelLayout()
   }
   displayBrightness.onExternalKeyAdjusted = { [weak self] item in
+   guard self?.cleaning.isActive == false else { return }
    self?.brightnessHUD.show(for: item)
   }
   displayBrightness.start()
@@ -832,29 +626,17 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     )
    )
   }
-  let hosting = NSHostingView(rootView:SettingsView(state:state))
-  hosting.sizingOptions = []
-  hostingView = hosting
-  window.contentView=hosting
   configureMainWindowFrame(recenter: true)
   var startupError: String?
   do { try startup.repairIfInstalled() } catch { startupError=error.localizedDescription }
   refreshStartup()
   if let message=startupError {
-   DispatchQueue.main.async { [weak self] in self?.showWindow(); self?.showStartupError(message) }
+   showStartupError(message)
   }
   let savedDuration = UserDefaults.standard.double(forKey:"keepAwakeDuration")
   state.awakeDuration = savedDuration > 0 ? savedDuration : nil
-  if theaterMode.isActive {
-   state.awakeDuration = nil
-   do {
-    try keepAwake.start(duration: nil)
-    syncAwakeState()
-   } catch {
-    syncAwakeState()
-    showPowerError(error.localizedDescription)
-   }
-  } else if UserDefaults.standard.bool(forKey:"keepAwakeEnabled") {
+  if !theaterMode.resumeAtLaunch(automaticSessionIsCurrent: { self.playerMonitor.resumeAutomaticSession() }),
+     UserDefaults.standard.bool(forKey: "keepAwakeEnabled") {
    do {
     try keepAwake.start(duration: nil)
     syncAwakeState()
@@ -868,20 +650,34 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
    ? true
    : UserDefaults.standard.bool(forKey: menuBarModeDefaultsKey)
   setMenuBarMode(savedMenuBarMode, save: false)
-  timer=Timer.scheduledTimer(withTimeInterval:3,repeats:true){ [weak self] _ in
-   self?.check()
-   self?.displayFeatures.syncFromSystem()
+  updateRefreshTimer()
+  sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+   forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+  ) { [weak self] _ in
+   self?.screensAsleep = true
+   self?.updateRefreshTimer()
+  }
+  wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+   forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+  ) { [weak self] _ in
+   self?.screensAsleep = false
+   self?.displayBrightness.screensDidWake()
+   self?.refreshVisibleControls(force: true)
+   self?.updateRefreshTimer()
+   self?.cleaning.screensChanged()
+   self?.schedulePanelLayout()
   }
   playerMonitor.start()
   if foregroundRequested || !CommandLine.arguments.contains("--background") { showCenterQuickPanel() }
-  if !AXIsProcessTrusted() { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary) }
  }
  func applyMenuBarVisibility(_ mode: MenuBarVisibilityMode) {
+  pendingMenuBarChange?.cancel()
+  pendingMenuBarChange = nil
   if mode.hidesOnDesktop, popover?.isShown == true {
    closeStatusBarPopover()
-   DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-    self?.displayFeatures.setMenuBarVisibility(mode)
-   }
+   let pending = DispatchWorkItem { [weak self] in self?.displayFeatures.setMenuBarVisibility(mode) }
+   pendingMenuBarChange = pending
+   DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: pending)
   } else {
    displayFeatures.setMenuBarVisibility(mode)
   }
@@ -891,11 +687,12 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame
    ?? NSRect(x: 0, y: 64, width: 1440, height: 860)
   let targetContentHeight = min(
-   DSLayout.mainWindowHeight,
+   DSLayout.mainWindowHeight, max(1, floor(visibleFrame.height - 24)),
    max(440, floor(visibleFrame.height - 72))
   )
+  let contentWidth = min(DSLayout.mainWindowWidth, max(1, floor(visibleFrame.width - 24)))
   let targetFrameSize = window.frameRect(
-   forContentRect: NSRect(x: 0, y: 0, width: DSLayout.mainWindowWidth, height: targetContentHeight)
+   forContentRect: NSRect(x: 0, y: 0, width: contentWidth, height: targetContentHeight)
   ).size
 
   var nextFrame = window.frame
@@ -930,175 +727,91 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
  func showWindow() {
   closePopover()
   guard let window else { foregroundRequested=true; return }
-  systemDarkMode.syncFromSystem()
-  displayBrightness.syncNativeBrightnesses()
-  displayFeatures.syncFromSystem()
+  setSurface(.settings, visible: true)
+  refreshStartup()
+  refreshVisibleControls()
+  if hostingView == nil {
+   let hosting = NSHostingView(rootView: SettingsView(state: state))
+   hosting.sizingOptions = []
+   hostingView = hosting
+   window.contentView = hosting
+  }
   configureMainWindowFrame(recenter: false)
-  AppIcon.apply()
   NSApp.setActivationPolicy(.regular)
   AppIcon.apply()
   window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+  presentDeferredNotice()
  }
  func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows:Bool) -> Bool {
   toggleCenterQuickPanel()
   return true
  }
  func applicationDidBecomeActive(_ notification:Notification) {
-  check()
-  systemDarkMode.syncFromSystem()
-  displayBrightness.syncNativeBrightnesses()
-  displayFeatures.syncFromSystem()
+  guard window != nil else { return }
+  refreshVisibleControls()
  }
  func windowDidBecomeKey(_ notification:Notification) {
-  check()
-  systemDarkMode.syncFromSystem()
-  displayBrightness.syncNativeBrightnesses()
-  displayFeatures.syncFromSystem()
+  refreshVisibleControls()
  }
  func applicationDidResignActive(_ notification:Notification) {
   if centerQuickPanel?.isVisible == true {
    closeCenterQuickPanel(triggeredByOutsideClick: true)
   }
  }
+ func windowDidMiniaturize(_ notification: Notification) {
+  guard (notification.object as? NSWindow) === window else { return }
+  setSurface(.settings, visible: false)
+ }
+ func windowDidDeminiaturize(_ notification: Notification) {
+  guard (notification.object as? NSWindow) === window else { return }
+  setSurface(.settings, visible: true)
+  refreshVisibleControls()
+  presentDeferredNotice()
+ }
+ func applicationDidHide(_ notification: Notification) {
+  setSurface(.settings, visible: false)
+ }
+ func applicationDidUnhide(_ notification: Notification) {
+  if window?.isVisible == true && !window.isMiniaturized {
+   setSurface(.settings, visible: true)
+   refreshVisibleControls()
+   presentDeferredNotice()
+  }
+ }
  func windowWillClose(_ notification:Notification) {
   guard (notification.object as? NSWindow) === window else { return }
+  setSurface(.settings, visible: false)
   if state.menuBarMode {
    NSApp.setActivationPolicy(.accessory)
    AppIcon.apply()
   }
  }
  func check() {
-  let granted = AXIsProcessTrusted()
-  state.permissionGranted = granted
-  if !granted {
-   windowMaximizeShortcut.reset()
-   if let t=tap { CGEvent.tapEnable(tap:t,enable:false); CFMachPortInvalidate(t); tap=nil }
-   if !cleaningWindows.isEmpty { exitCleaning() }
-   state.ready=false; state.status="请开启辅助功能权限，以启用亮度键与清洁"; return
-  }
-  if let activeTap=tap {
-   let enabled=CGEvent.tapIsEnabled(tap:activeTap)
-   state.ready=enabled
-   state.status=enabled ? "亮度键细调已启用" : "键盘监听未就绪，请重新打开程序"
-   return
-  }
-  let callback:CGEventTapCallBack = { _,type,event,ctx in
-   guard let ctx=ctx else{return Unmanaged.passUnretained(event)}
-   let app=Unmanaged<ScreenHelperApp>.fromOpaque(ctx).takeUnretainedValue()
-   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-    app.windowMaximizeShortcut.reset()
-    if let t=app.tap { CGEvent.tapEnable(tap:t,enable:true) }
-    if !app.cleaningWindows.isEmpty { DispatchQueue.main.async { app.exitCleaning() } }
-    return Unmanaged.passUnretained(event)
-   }
-   if !app.cleaningWindows.isEmpty && (type == .keyDown || type == .keyUp || type == .flagsChanged || type.rawValue == 14) {
-    app.windowMaximizeShortcut.reset()
-    return nil
-   }
-   if type == .keyDown || type == .keyUp {
-    if app.windowMaximizeShortcut.handleKeyEvent(type: type, event: event) {
-     return nil
-    }
-    return Unmanaged.passUnretained(event)
-   }
-   guard type.rawValue == 14, let e=NSEvent(cgEvent:event), e.subtype.rawValue==8 else {return Unmanaged.passUnretained(event)}
-   let key=(e.data1 >> 16) & 0xffff
-   guard key==2 || key==3 else{return Unmanaged.passUnretained(event)}
-   let modifiers:CGEventFlags=[.maskShift,.maskAlternate,.maskCommand,.maskControl]
-   guard event.flags.intersection(modifiers).isEmpty else {return Unmanaged.passUnretained(event)}
-   let keyState = (e.data1 & 0x0000_ff00) >> 8
-   let isKeyDown = keyState == 0xA
-   switch app.displayBrightness.handleBrightnessKey(isUp: key == 2, isKeyDown: isKeyDown, mouseLocation: NSEvent.mouseLocation) {
-   case .passToSystemWithFineModifiers:
-    event.flags=event.flags.union([.maskShift,.maskAlternate])
-    return Unmanaged.passUnretained(event)
-   case .consumedByExternalDisplay:
-    return nil
-   }
-  }
-  let mask = (CGEventMask(1)<<14) | (CGEventMask(1)<<CGEventType.keyDown.rawValue) | (CGEventMask(1)<<CGEventType.keyUp.rawValue) | (CGEventMask(1)<<CGEventType.flagsChanged.rawValue)
-  guard let t=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:callback,userInfo:Unmanaged.passUnretained(self).toOpaque()), let src=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,t,0) else {state.ready=false; state.status="键盘监听未就绪，请检查权限或重新打开程序"; return}
-  tap=t; CFRunLoopAddSource(CFRunLoopGetMain(),src,.commonModes); CGEvent.tapEnable(tap:t,enable:true); state.ready=true; state.status="亮度键细调已启用"
+  keyboard.refresh()
  }
  @objc func startCleaning() {
   closePopover()
-  guard cleaningWindows.isEmpty, !isExitingCleaning else { return }
-  guard AXIsProcessTrusted(), let activeTap=tap, CGEvent.tapIsEnabled(tap:activeTap) else {
-   let alert=NSAlert(); alert.messageText="无法进入屏幕清洁模式"; alert.informativeText="键盘拦截尚未启用，请先在系统设置中授权并确认状态为已启用。"; alert.addButton(withTitle:"好")
-   if window.isVisible { alert.beginSheetModal(for: window) } else { alert.runModal() }
+  guard !cleaning.isActive else { return }
+  check()
+  guard keyboard.isReady else {
+   showNotice(InlineNoticeModel(kind: .warning, title: "无法进入屏幕清洁模式",
+                                 message: state.status, placement: .clean))
+   showWindow()
    return
   }
-  let screens=NSScreen.screens
-  guard !screens.isEmpty else { return }
-  isExitingCleaning = false
   brightnessHUD.hideImmediately()
-  cleaningState.hudVisible = true
-  cleaningState.background = .black
-  setCursorHidden(false)
-  NSApp.activate(ignoringOtherApps:true)
-  for screen in screens {
-   let panel=CleaningWindow(contentRect:screen.frame,styleMask:.borderless,backing:.buffered,defer:false)
-   panel.isReleasedWhenClosed=false
-   panel.acceptsMouseMovedEvents=true
-   panel.backgroundColor = .black
-   panel.isOpaque=true
-   panel.alphaValue = 0
-   panel.level = .screenSaver
-   panel.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.stationary]
-   let overlay = NSHostingView(rootView: CleaningOverlayView(state: cleaningState) { [weak self] in
-    self?.exitCleaning()
-   })
-   overlay.frame = NSRect(origin:.zero,size:screen.frame.size)
-   overlay.autoresizingMask = [.width, .height]
-   panel.contentView = overlay
-   cleaningWindows.append(panel)
-   panel.makeKeyAndOrderFront(nil)
-  }
-  if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-   for panel in cleaningWindows { panel.alphaValue = 1 }
-  } else {
-   NSAnimationContext.runAnimationGroup { context in
-    context.duration = 0.24
-    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    for panel in cleaningWindows { panel.animator().alphaValue = 1 }
-   }
-  }
-  cleaningMouseMonitor = NSEvent.addLocalMonitorForEvents(
-   matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseDown, .rightMouseDown, .scrollWheel]
-  ) { [weak self] event in
-   self?.revealCleaningHUD()
-   return event
-  }
-  revealCleaningHUD()
- }
- @objc func exitCleaning() {
-  guard !isExitingCleaning, !cleaningWindows.isEmpty else { return }
-  isExitingCleaning = true
-  cleaningHideTimer?.invalidate(); cleaningHideTimer=nil
-  if let monitor=cleaningMouseMonitor { NSEvent.removeMonitor(monitor); cleaningMouseMonitor=nil }
-  setCursorHidden(false)
-  let panels=cleaningWindows
-  let cleanup = { [weak self] in
-   guard let self else { return }
-   self.cleaningWindows.removeAll()
-   for panel in panels { panel.orderOut(nil); panel.close() }
-   self.isExitingCleaning = false
-  }
-  if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-   cleanup()
-  } else {
-   NSAnimationContext.runAnimationGroup({ context in
-    context.duration = 0.18
-    context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-    for panel in panels { panel.animator().alphaValue = 0 }
-   }, completionHandler: cleanup)
-  }
+  windowMaximizeFeedback.hideImmediately()
+  keyboard.resetKeys()
+  cleaning.begin()
+  updateRefreshTimer()
  }
  func syncAwakeState() {
   state.awake = keepAwake.enabled
   state.awakeSince = keepAwake.startedAt
   state.awakeExpiresAt = keepAwake.expiresAt
-  UserDefaults.standard.set(keepAwake.enabled && keepAwake.expiresAt == nil, forKey: "keepAwakeEnabled")
+  // Only the session journal can resume a temporary, theater-owned assertion.
+  let temporary = theaterMode.ownsTemporaryAwake
+  UserDefaults.standard.set(!temporary && keepAwake.enabled && keepAwake.expiresAt == nil, forKey: "keepAwakeEnabled")
  }
  func toggleAwake(_ enabled: Bool) {
   do {
@@ -1132,7 +845,22 @@ final class ScreenHelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   )
  }
  @objc func exitApp(){ NSApp.terminate(nil) }
- func applicationWillTerminate(_ n:Notification){playerMonitor.stop();closePopover();brightnessHUD.hideImmediately();displayBrightness.restoreAllGammaIfNeeded();setCursorHidden(false);keepAwake.stop();timer?.invalidate();if let t=tap {CGEvent.tapEnable(tap:t,enable:false); CFMachPortInvalidate(t)}}
+ func applicationWillTerminate(_ n:Notification){
+  shuttingDown = true
+  retirePanels?.cancel()
+  playerMonitor.stop()
+  closePopover()
+  brightnessHUD.hideImmediately()
+  windowMaximizeFeedback.hideImmediately()
+  displayBrightness.restoreAllGammaIfNeeded()
+  pendingMenuBarChange?.cancel()
+  if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+  if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+  cleaning.onEnded = nil
+  keyboard.stop()
+  keepAwake.stop()
+  timer?.invalidate()
+ }
 }
 if CommandLine.arguments.contains("--test-keep-awake") {
  let controller=KeepAwakeController()
@@ -1167,12 +895,14 @@ if iconDiagnostic {
  exit(0)
 }
 let instanceGate: SingleInstance
+let acquiredInstance: Bool
 do {
  let cache=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/com.local.nativebrightness/instance.lock")
  instanceGate=try SingleInstance(lockURL:cache)
+ acquiredInstance = try instanceGate.acquire()
 } catch { fputs("Unable to initialize single-instance lock: \(error)\n",stderr); exit(1) }
 let reopenName=Notification.Name("com.local.nativebrightness.showWindow")
-if !instanceGate.acquire() {
+if !acquiredInstance {
  if !CommandLine.arguments.contains("--background") {
   DistributedNotificationCenter.default().postNotificationName(reopenName, object:NSUserName(), userInfo:nil, deliverImmediately:true)
  }

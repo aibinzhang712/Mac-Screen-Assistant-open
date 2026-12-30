@@ -9,6 +9,14 @@ final class SingleInstance {
         descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
-    func acquire() -> Bool { flock(descriptor, LOCK_EX | LOCK_NB) == 0 }
+    func acquire() throws -> Bool {
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let error = errno
+            if error == EINTR { continue }
+            if error == EWOULDBLOCK || error == EAGAIN { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        }
+        return true
+    }
     deinit { if descriptor >= 0 { close(descriptor) } }
 }

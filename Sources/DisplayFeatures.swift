@@ -74,6 +74,8 @@ struct DisplayFeaturesState: Equatable {
     var displayMirror: DisplayFeatureStatus
     var menuBarVisibility: MenuBarVisibilityMode
     var keyboardBacklight: KeyboardBacklightStatus
+    var autoBrightnessDisplayKey: String?
+    var displayMirrorSummary = ""
 
     static let initial = DisplayFeaturesState(
         autoBrightness: .unsupported,
@@ -88,20 +90,34 @@ struct DisplayFeaturesState: Equatable {
 protocol DisplayFeaturesAdapting: AnyObject {
     var onKeyboardBacklightChanged: (() -> Void)? { get set }
     var onMenuBarVisibilityChanged: (() -> Void)? { get set }
-    func autoBrightnessStatus() -> DisplayFeatureStatus
-    func setAutoBrightness(_ enabled: Bool) -> Bool
+    func displayStatuses() -> (auto: DisplayFeatureStatus, mirror: DisplayFeatureStatus)
+    var autoBrightnessDisplayKey: String? { get }
+    var displayMirrorSummary: String { get }
+    var mirrorError: String? { get }
+    func setAutoBrightness(_ enabled: Bool, matching key: String?) -> Bool
     func trueToneStatus() -> DisplayFeatureStatus
     func setTrueTone(_ enabled: Bool) -> Bool
     func nightShiftStatus() -> DisplayFeatureStatus
     func setNightShift(_ enabled: Bool) -> Bool
-    func displayMirrorStatus() -> DisplayFeatureStatus
     func setDisplayMirror(_ enabled: Bool) -> Bool
     func menuBarVisibilityMode() -> MenuBarVisibilityMode
     func setMenuBarVisibilityMode(_ mode: MenuBarVisibilityMode) -> Bool
     func keyboardBacklightStatus() -> KeyboardBacklightStatus
     func setKeyboardBrightness(_ value: Double) -> Bool
     func setKeyboardAutoBrightness(_ enabled: Bool) -> Bool
-    func sleepDisplays() -> Bool
+    func sleepDisplays(completion: @escaping (Bool) -> Void)
+    func setKeyboardAutoBrightness(_ enabled: Bool, completion: @escaping (Bool) -> Void)
+    func cancelPendingKeyboardChange()
+}
+
+extension DisplayFeaturesAdapting {
+    var autoBrightnessDisplayKey: String? { nil }
+    var displayMirrorSummary: String { "" }
+    var mirrorError: String? { nil }
+    func cancelPendingKeyboardChange() {}
+    func setKeyboardAutoBrightness(_ enabled: Bool, completion: @escaping (Bool) -> Void) {
+        completion(setKeyboardAutoBrightness(enabled))
+    }
 }
 
 final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
@@ -143,6 +159,47 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
 
     private typealias SLSMainConnectionIDFn = @convention(c) () -> UInt32
     private typealias SLSSetMenuBarAutohideFn = @convention(c) (UInt32, Bool) -> Int32
+
+    // Reject forwarding stubs and incompatible ABIs before converting an IMP.
+    private enum ABI {
+        case bool, object, keyboardID, float, block, void, blueLightPointer
+
+        func accepts(_ encoding: String) -> Bool {
+            let raw = String(encoding.drop(while: { "rnNoORV".contains($0) }))
+            switch self {
+            case .bool: return ["B", "c", "C"].contains(raw)
+            case .object: return raw == "@" || raw.hasPrefix("@\"")
+            case .keyboardID: return ["Q", "q"].contains(raw)
+            case .float: return raw == "f"
+            case .block: return raw.hasPrefix("@?")
+            case .void: return raw == "v"
+            case .blueLightPointer:
+                guard raw.hasPrefix("^{"), raw.hasSuffix("}") else { return false }
+                // Ignore structure and field names, but require the known field layout.
+                let fields = raw.dropFirst().replacingOccurrences(
+                    of: #"\{[^={}]*=|\}|"[^"]*""#, with: "", options: .regularExpression
+                )
+                return fields.range(of: #"^[BcC]{3}[iI]{5}[Qq][BcC]$"#, options: .regularExpression) != nil
+            }
+        }
+    }
+
+    private static func implementation<T>(_ cls: AnyClass, _ sel: Selector, _ result: ABI,
+                                          _ arguments: [ABI], as type: T.Type) -> T? {
+        guard let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == UInt32(arguments.count + 2) else { return nil }
+        let returnType = method_copyReturnType(method)
+        defer { free(returnType) }
+        guard result.accepts(String(cString: returnType)) else { return nil }
+        for (index, argument) in arguments.enumerated() {
+            guard let value = method_copyArgumentType(method, UInt32(index + 2)) else { return nil }
+            defer { free(value) }
+            guard argument.accepts(String(cString: value)) else { return nil }
+        }
+        return unsafeBitCast(method_getImplementation(method), to: type)
+    }
+
+    private var pendingKeyboardChange: DispatchWorkItem?
 
     private static let hideMenuBarPrefKey = "_HIHideMenuBar" as CFString
     private static let fullScreenMenuBarVisiblePrefKey = "AppleMenuBarVisibleInFullscreen" as CFString
@@ -218,10 +275,10 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         if dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY) != nil {
             if let cls = NSClassFromString("CBTrueToneClient") as? NSObject.Type {
                 trueToneClient = cls.init()
-                trueToneSupportedFn = class_getMethodImplementation(cls, supportedSel).map { unsafeBitCast($0, to: BoolGetter.self) }
-                trueToneAvailableFn = class_getMethodImplementation(cls, availableSel).map { unsafeBitCast($0, to: BoolGetter.self) }
-                trueToneEnabledFn = class_getMethodImplementation(cls, enabledSel).map { unsafeBitCast($0, to: BoolGetter.self) }
-                trueToneSetEnabledFn = class_getMethodImplementation(cls, setEnabledSel).map { unsafeBitCast($0, to: BoolSetter.self) }
+                trueToneSupportedFn = Self.implementation(cls, supportedSel, .bool, [], as: BoolGetter.self)
+                trueToneAvailableFn = Self.implementation(cls, availableSel, .bool, [], as: BoolGetter.self)
+                trueToneEnabledFn = Self.implementation(cls, enabledSel, .bool, [], as: BoolGetter.self)
+                trueToneSetEnabledFn = Self.implementation(cls, setEnabledSel, .bool, [.bool], as: BoolSetter.self)
             } else {
                 trueToneClient = nil
                 trueToneSupportedFn = nil
@@ -232,9 +289,9 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
 
             if let cls = NSClassFromString("CBBlueLightClient") as? NSObject.Type {
                 blueLightClient = cls.init()
-                blueLightSupportedFn = class_getMethodImplementation(cls, supportedSel).map { unsafeBitCast($0, to: BoolGetter.self) }
-                blueLightStatusFn = class_getMethodImplementation(cls, getBlueLightStatusSel).map { unsafeBitCast($0, to: BlueLightStatusFn.self) }
-                blueLightSetEnabledFn = class_getMethodImplementation(cls, setEnabledSel).map { unsafeBitCast($0, to: BoolSetter.self) }
+                blueLightSupportedFn = Self.implementation(cls, supportedSel, .bool, [], as: BoolGetter.self)
+                blueLightStatusFn = Self.implementation(cls, getBlueLightStatusSel, .bool, [.blueLightPointer], as: BlueLightStatusFn.self)
+                blueLightSetEnabledFn = Self.implementation(cls, setEnabledSel, .bool, [.bool], as: BoolSetter.self)
             } else {
                 blueLightClient = nil
                 blueLightSupportedFn = nil
@@ -244,16 +301,16 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
 
             if let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type {
                 keyboardClient = cls.init()
-                copyKeyboardIDsFn = class_getMethodImplementation(cls, copyKeyboardIDsSel).map { unsafeBitCast($0, to: CopyKeyboardIDsFn.self) }
-                keyboardBrightnessFn = class_getMethodImplementation(cls, brightnessForKeyboardSel).map { unsafeBitCast($0, to: KeyboardFloatGetter.self) }
-                keyboardSetBrightnessFn = class_getMethodImplementation(cls, setBrightnessForKeyboardSel).map { unsafeBitCast($0, to: KeyboardFloatSetter.self) }
-                keyboardAmbientAvailableFn = class_getMethodImplementation(cls, ambientAvailableSel).map { unsafeBitCast($0, to: KeyboardBoolGetter.self) }
-                keyboardAutoEnabledFn = class_getMethodImplementation(cls, autoEnabledSel).map { unsafeBitCast($0, to: KeyboardBoolGetter.self) }
-                keyboardEnableAutoFn = class_getMethodImplementation(cls, enableAutoSel).map { unsafeBitCast($0, to: KeyboardBoolSetter.self) }
-                keyboardSuppressedFn = class_getMethodImplementation(cls, suppressedSel).map { unsafeBitCast($0, to: KeyboardBoolGetter.self) }
-                keyboardSaturatedFn = class_getMethodImplementation(cls, saturatedSel).map { unsafeBitCast($0, to: KeyboardBoolGetter.self) }
-                keyboardRegisterNotifFn = class_getMethodImplementation(cls, registerNotifSel).map { unsafeBitCast($0, to: KeyboardRegisterNotifFn.self) }
-                keyboardUnregisterNotifFn = class_getMethodImplementation(cls, unregisterNotifSel).map { unsafeBitCast($0, to: KeyboardUnregisterNotifFn.self) }
+                copyKeyboardIDsFn = Self.implementation(cls, copyKeyboardIDsSel, .object, [], as: CopyKeyboardIDsFn.self)
+                keyboardBrightnessFn = Self.implementation(cls, brightnessForKeyboardSel, .float, [.keyboardID], as: KeyboardFloatGetter.self)
+                keyboardSetBrightnessFn = Self.implementation(cls, setBrightnessForKeyboardSel, .bool, [.float, .keyboardID], as: KeyboardFloatSetter.self)
+                keyboardAmbientAvailableFn = Self.implementation(cls, ambientAvailableSel, .bool, [.keyboardID], as: KeyboardBoolGetter.self)
+                keyboardAutoEnabledFn = Self.implementation(cls, autoEnabledSel, .bool, [.keyboardID], as: KeyboardBoolGetter.self)
+                keyboardEnableAutoFn = Self.implementation(cls, enableAutoSel, .bool, [.bool, .keyboardID], as: KeyboardBoolSetter.self)
+                keyboardSuppressedFn = Self.implementation(cls, suppressedSel, .bool, [.keyboardID], as: KeyboardBoolGetter.self)
+                keyboardSaturatedFn = Self.implementation(cls, saturatedSel, .bool, [.keyboardID], as: KeyboardBoolGetter.self)
+                keyboardRegisterNotifFn = Self.implementation(cls, registerNotifSel, .void, [.object, .keyboardID, .block], as: KeyboardRegisterNotifFn.self)
+                keyboardUnregisterNotifFn = Self.implementation(cls, unregisterNotifSel, .void, [], as: KeyboardUnregisterNotifFn.self)
             } else {
                 keyboardClient = nil
                 copyKeyboardIDsFn = nil
@@ -305,7 +362,7 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
     }
 
     deinit {
-        if let client = keyboardClient, let unregister = keyboardUnregisterNotifFn {
+        if keyboardNotificationHandler != nil, let client = keyboardClient, let unregister = keyboardUnregisterNotifFn {
             unregister(client, unregisterNotifSel)
         }
         keyboardNotificationHandler = nil
@@ -337,7 +394,7 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
 
     private func registerKeyboardNotifications() {
         guard let client = keyboardClient,
-              let register = keyboardRegisterNotifFn,
+              let register = keyboardRegisterNotifFn, keyboardUnregisterNotifFn != nil,
               let keyID = primaryKeyboardBacklightID() else {
             return
         }
@@ -364,15 +421,21 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return Array(ids.prefix(Int(count)))
     }
 
-    private func onlineALSDisplayIDs() -> [CGDirectDisplayID] {
-        guard let hasALS else { return [] }
-        return onlineDisplayIDs().filter { hasALS($0) }.sorted { lhs, rhs in
-            let lBuiltin = CGDisplayIsBuiltin(lhs) != 0
-            let rBuiltin = CGDisplayIsBuiltin(rhs) != 0
-            if lBuiltin != rBuiltin { return lBuiltin }
-            return lhs < rhs
-        }
+    // Resolve one sensor and bind each write to the display that was read.
+    // Desktop Macs may have only a sensor-equipped external display.
+    private func ambientDisplay(in ids: [CGDirectDisplayID]) -> (id: CGDirectDisplayID, key: String)? {
+        guard let hasALS, getALS != nil, setALS != nil else { return nil }
+        let builtins = ids.filter { CGDisplayIsBuiltin($0) != 0 }
+        let candidates = builtins.isEmpty ? ids.filter { CGDisplayIsActive($0) != 0 } : builtins
+        let supported = candidates.filter { hasALS($0) }
+        guard supported.count == 1, let id = supported.first else { return nil }
+        let serial = CGDisplaySerialNumber(id)
+        guard !builtins.isEmpty || (serial != 0 && serial != UInt32.max) else { return nil }
+        let kind = builtins.isEmpty ? "external" : "builtin"
+        return (id, "\(kind)-\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(serial)")
     }
+
+    private(set) var autoBrightnessDisplayKey: String?
 
     private func primaryKeyboardBacklightID() -> UInt64? {
         guard let client = keyboardClient, let copyFn = copyKeyboardIDsFn else { return nil }
@@ -382,8 +445,16 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return idsObj.first?.uint64Value
     }
 
-    func autoBrightnessStatus() -> DisplayFeatureStatus {
-        guard let getALS, let firstID = onlineALSDisplayIDs().first else {
+    func displayStatuses() -> (auto: DisplayFeatureStatus, mirror: DisplayFeatureStatus) {
+        // Both controls should describe the same sample of connected displays.
+        let ids = onlineDisplayIDs()
+        return (autoBrightnessStatus(in: ids), displayMirrorStatus(in: ids))
+    }
+
+    private func autoBrightnessStatus(in ids: [CGDirectDisplayID]) -> DisplayFeatureStatus {
+        let target = ambientDisplay(in: ids)
+        autoBrightnessDisplayKey = target?.key
+        guard let getALS, let firstID = target?.id else {
             return .unsupported
         }
         var enabled = false
@@ -395,24 +466,16 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         )
     }
 
-    func setAutoBrightness(_ enabled: Bool) -> Bool {
-        guard let setALS else { return false }
-        let ids = onlineALSDisplayIDs()
-        guard !ids.isEmpty else { return false }
-        var anySucceeded = false
-        for id in ids {
-            if setALS(id, enabled) == 0 {
-                anySucceeded = true
-            }
-        }
-        return anySucceeded
+    func setAutoBrightness(_ enabled: Bool, matching key: String?) -> Bool {
+        guard let setALS, let target = ambientDisplay(in: onlineDisplayIDs()), target.key == key else { return false }
+        return setALS(target.id, enabled) == 0
     }
 
     func trueToneStatus() -> DisplayFeatureStatus {
         guard let client = trueToneClient,
               let supportedFn = trueToneSupportedFn,
               let availableFn = trueToneAvailableFn,
-              let enabledFn = trueToneEnabledFn else {
+              let enabledFn = trueToneEnabledFn, trueToneSetEnabledFn != nil else {
             return .unsupported
         }
         let supported = supportedFn(client, supportedSel).boolValue
@@ -436,7 +499,7 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
     func nightShiftStatus() -> DisplayFeatureStatus {
         guard let client = blueLightClient,
               let supportedFn = blueLightSupportedFn,
-              let statusFn = blueLightStatusFn else {
+              let statusFn = blueLightStatusFn, blueLightSetEnabledFn != nil else {
             return .unsupported
         }
         let supported = supportedFn(client, supportedSel).boolValue
@@ -466,56 +529,102 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return setEnabledFn(client, setEnabledSel, ObjCBool(enabled)).boolValue
     }
 
-    func displayMirrorStatus() -> DisplayFeatureStatus {
-        let ids = onlineDisplayIDs()
-        guard ids.count >= 2 else {
-            return DisplayFeatureStatus(supported: true, available: false, enabled: false)
+    // Display IDs in a mirror group all resolve to the same source.
+    // A separate group or extended desktop must survive a group toggle.
+    struct MirrorPlan: Equatable {
+        let source: CGDirectDisplayID
+        let targets: [CGDirectDisplayID]
+        let mirrored: Bool
+        let mixed: Bool
+
+        static func resolve(awake ids: [CGDirectDisplayID], primary: CGDirectDisplayID,
+                            mirrorSource: (CGDirectDisplayID) -> CGDirectDisplayID?,
+                            isActive: (CGDirectDisplayID) -> Bool) -> Self? {
+            guard ids.count > 1 else { return nil }
+            let groups = ids.compactMap { id in mirrorSource(id).map { (id: id, source: $0) } }
+            if let group = groups.first(where: { $0.id == primary }) ?? groups.first {
+                let source = group.source
+                let targets = groups.filter { $0.id != source && $0.source == source }.map(\.id)
+                guard ids.contains(source), !targets.isEmpty else { return nil }
+                return Self(source: source, targets: targets, mirrored: true, mixed: targets.count + 1 < ids.count)
+            }
+            guard ids.contains(primary), isActive(primary) else { return nil }
+            let targets = ids.filter { $0 != primary && isActive($0) }
+            guard !targets.isEmpty else { return nil }
+            return Self(source: primary, targets: targets, mirrored: false, mixed: false)
         }
-        let mirrored = ids.contains { CGDisplayIsInMirrorSet($0) != 0 }
-        return DisplayFeatureStatus(supported: true, available: true, enabled: mirrored)
     }
 
+    private func mirrorPlan(in ids: [CGDirectDisplayID]) -> MirrorPlan? {
+        guard ids.count > 1 else { return nil }
+        return MirrorPlan.resolve(awake: ids.filter { CGDisplayIsAsleep($0) == 0 }, primary: CGMainDisplayID(),
+            mirrorSource: { id in
+                guard CGDisplayIsInMirrorSet(id) != 0 else { return nil }
+                let origin = CGDisplayMirrorsDisplay(id)
+                return origin == kCGNullDirectDisplay ? CGDisplayPrimaryDisplay(id) : origin
+            }, isActive: { CGDisplayIsActive($0) != 0 })
+    }
+
+    private(set) var displayMirrorSummary = ""
+    private var lastMirrorPlan: MirrorPlan?
+
+    private func displayMirrorStatus(in ids: [CGDirectDisplayID]) -> DisplayFeatureStatus {
+        lastMirrorPlan = mirrorPlan(in: ids)
+        guard let plan = lastMirrorPlan else {
+            displayMirrorSummary = "连接可用的外接显示器后可切换镜像或扩展桌面"
+            return DisplayFeatureStatus(supported: true, available: false, enabled: false)
+        }
+        let screens = NSScreen.screens
+        func name(_ id: CGDirectDisplayID) -> String {
+            if CGDisplayIsBuiltin(id) != 0 { return "内建屏幕" }
+            return screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }?.localizedName ?? "显示器 \(id)"
+        }
+        let status = plan.mixed ? "部分镜像" : (plan.mirrored ? "镜像中" : "开启后")
+        displayMirrorSummary = "\(status) · \(name(plan.source)) → \(plan.targets.map(name).joined(separator: "、"))"
+        return DisplayFeatureStatus(supported: true, available: true, enabled: plan.mirrored)
+    }
+
+    private(set) var mirrorError: String?
+
     func setDisplayMirror(_ enabled: Bool) -> Bool {
-        let ids = onlineDisplayIDs()
-        guard ids.count >= 2 else { return false }
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+        mirrorError = nil
+        guard let plan = mirrorPlan(in: onlineDisplayIDs()), let previous = lastMirrorPlan,
+              plan.source == previous.source, Set(plan.targets) == Set(previous.targets),
+              plan.mirrored == previous.mirrored, plan.mixed == previous.mixed else {
+            mirrorError = "显示器布局已变化，请确认新的镜像范围后再试。"
             return false
         }
-        let primary = ids.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? CGMainDisplayID()
-        for id in ids {
-            let result: CGError
-            if enabled {
-                if id != primary {
-                    result = CGConfigureDisplayMirrorOfDisplay(cfg, id, primary)
-                } else {
-                    continue
-                }
-            } else {
-                result = CGConfigureDisplayMirrorOfDisplay(cfg, id, kCGNullDirectDisplay)
-            }
+        guard plan.mirrored != enabled else { return true }
+        func failed(_ stage: String, _ error: CGError) -> Bool {
+            mirrorError = "\(stage)失败（系统错误 \(error.rawValue)），请确认显示器连接及全屏应用状态后重试。"
+            return false
+        }
+        var config: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&config)
+        guard begin == .success, let cfg = config else { return failed("创建镜像配置", begin) }
+        for target in plan.targets {
+            let result = CGConfigureDisplayMirrorOfDisplay(cfg, target, enabled ? plan.source : kCGNullDirectDisplay)
             guard result == .success else {
                 CGCancelDisplayConfiguration(cfg)
-                return false
+                return failed("设置镜像目标", result)
             }
         }
-        let status = CGCompleteDisplayConfiguration(cfg, .forSession)
-        if status != .success {
-            CGCancelDisplayConfiguration(cfg)
-            return false
-        }
-        return true
+        // Completion consumes the configuration even when it returns an error.
+        let result = CGCompleteDisplayConfiguration(cfg, .forSession)
+        return result == .success || failed("提交镜像配置", result)
     }
 
     func keyboardBacklightStatus() -> KeyboardBacklightStatus {
         guard let client = keyboardClient,
               let keyID = primaryKeyboardBacklightID(),
-              let brightnessFn = keyboardBrightnessFn else {
+              let brightnessFn = keyboardBrightnessFn, keyboardSetBrightnessFn != nil else {
             return .unsupported
         }
         let rawBrightness = Double(brightnessFn(client, brightnessForKeyboardSel, keyID))
         let clamped = min(1.0, max(0.0, rawBrightness))
-        let autoSupported = keyboardAmbientAvailableFn?(client, ambientAvailableSel, keyID).boolValue ?? false
+        let autoSupported = keyboardEnableAutoFn != nil && keyboardAutoEnabledFn != nil && (keyboardAmbientAvailableFn?(client, ambientAvailableSel, keyID).boolValue ?? false)
         let autoEnabled = autoSupported && (keyboardAutoEnabledFn?(client, autoEnabledSel, keyID).boolValue ?? false)
         let isSaturated = keyboardSaturatedFn?(client, saturatedSel, keyID).boolValue ?? false
         return KeyboardBacklightStatus(
@@ -537,23 +646,61 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return setBrightnessFn(client, setBrightnessForKeyboardSel, clamped, keyID).boolValue
     }
 
+    func cancelPendingKeyboardChange() {
+        pendingKeyboardChange?.cancel()
+        pendingKeyboardChange = nil
+    }
+
     func setKeyboardAutoBrightness(_ enabled: Bool) -> Bool {
-        guard let client = keyboardClient,
-              let keyID = primaryKeyboardBacklightID(),
-              let enableAutoFn = keyboardEnableAutoFn else {
-            return false
+        cancelPendingKeyboardChange()
+        guard let client = keyboardClient, let id = primaryKeyboardBacklightID(),
+              let enable = keyboardEnableAutoFn else { return false }
+        return enable(client, enableAutoSel, ObjCBool(enabled), id).boolValue
+    }
+
+    func setKeyboardAutoBrightness(_ enabled: Bool, completion: @escaping (Bool) -> Void) {
+        cancelPendingKeyboardChange()
+        guard enabled, let client = keyboardClient, let id = primaryKeyboardBacklightID() else {
+            completion(setKeyboardAutoBrightness(enabled))
+            return
         }
-        if enabled {
-            if keyboardSuppressedFn?(client, suppressedSel, keyID).boolValue == true {
-                _ = keyboardSetBrightnessFn?(client, setBrightnessForKeyboardSel, 0.001, keyID)
-                usleep(60_000)
+        func schedule(_ delay: TimeInterval, _ action: @escaping () -> Void) {
+            let work = DispatchWorkItem(block: action)
+            pendingKeyboardChange = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.pendingKeyboardChange = nil
+            guard self.primaryKeyboardBacklightID() == id, let enable = self.keyboardEnableAutoFn else {
+                completion(false)
+                return
             }
-            if keyboardAutoEnabledFn?(client, autoEnabledSel, keyID).boolValue == true {
-                _ = enableAutoFn(client, enableAutoSel, ObjCBool(false), keyID)
-                usleep(40_000)
+            completion(enable(client, self.enableAutoSel, ObjCBool(true), id).boolValue)
+        }
+        let enableAuto = { [weak self] in
+            guard let self else { return }
+            self.pendingKeyboardChange = nil
+            guard self.primaryKeyboardBacklightID() == id else { completion(false); return }
+            if self.keyboardAutoEnabledFn?(client, self.autoEnabledSel, id).boolValue == true {
+                guard self.keyboardEnableAutoFn?(client, self.enableAutoSel, ObjCBool(false), id).boolValue == true else {
+                    completion(false)
+                    return
+                }
+                schedule(0.04, finish)
+            } else {
+                finish()
             }
         }
-        return enableAutoFn(client, enableAutoSel, ObjCBool(enabled), keyID).boolValue
+        if keyboardSuppressedFn?(client, suppressedSel, id).boolValue == true {
+            guard keyboardSetBrightnessFn?(client, setBrightnessForKeyboardSel, 0.001, id).boolValue == true else {
+                completion(false)
+                return
+            }
+            schedule(0.06, enableAuto)
+        } else {
+            enableAuto()
+        }
     }
 
     private func readAnyAppBoolPreference(_ key: CFString, defaultValue: Bool) -> Bool {
@@ -625,15 +772,19 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return menuBarVisibilityMode() == mode
     }
 
-    func sleepDisplays() -> Bool {
+    func sleepDisplays(completion: @escaping (Bool) -> Void) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = ["displaysleepnow"]
+        process.terminationHandler = { completed in
+            let success = completed.terminationReason == .exit && completed.terminationStatus == 0
+            DispatchQueue.main.async { completion(success) }
+        }
         do {
             try process.run()
-            return true
         } catch {
-            return false
+            process.terminationHandler = nil
+            completion(false)
         }
     }
 }
@@ -641,6 +792,8 @@ final class SystemDisplayFeaturesAdapter: DisplayFeaturesAdapting {
 final class DisplayFeaturesController {
     private let adapter: DisplayFeaturesAdapting
     private(set) var state: DisplayFeaturesState
+    private var keyboardReadback: DispatchWorkItem?
+    private var keyboardChangeID = 0
     private var lastManualKeyboardDragAt: Date = .distantPast
 
     var onChange: ((DisplayFeaturesState) -> Void)?
@@ -648,14 +801,7 @@ final class DisplayFeaturesController {
 
     init(adapter: DisplayFeaturesAdapting = SystemDisplayFeaturesAdapter()) {
         self.adapter = adapter
-        self.state = DisplayFeaturesState(
-            autoBrightness: adapter.autoBrightnessStatus(),
-            trueTone: adapter.trueToneStatus(),
-            nightShift: adapter.nightShiftStatus(),
-            displayMirror: adapter.displayMirrorStatus(),
-            menuBarVisibility: adapter.menuBarVisibilityMode(),
-            keyboardBacklight: adapter.keyboardBacklightStatus()
-        )
+        self.state = Self.readState(adapter)
         self.adapter.onKeyboardBacklightChanged = { [weak self] in
             self?.handleKeyboardBacklightNotification()
         }
@@ -666,27 +812,43 @@ final class DisplayFeaturesController {
 
     private func handleKeyboardBacklightNotification() {
         guard Date().timeIntervalSince(lastManualKeyboardDragAt) >= 0.15 else { return }
-        syncFromSystem()
+        syncKeyboard()
+    }
+
+    private func syncKeyboard() {
+        let status = adapter.keyboardBacklightStatus()
+        if state.keyboardBacklight != status {
+            state.keyboardBacklight = status
+            onChange?(state)
+        }
+    }
+
+    private static func readState(_ adapter: DisplayFeaturesAdapting) -> DisplayFeaturesState {
+        let displays = adapter.displayStatuses()
+        return DisplayFeaturesState(
+            autoBrightness: displays.auto,
+            trueTone: adapter.trueToneStatus(),
+            nightShift: adapter.nightShiftStatus(),
+            displayMirror: displays.mirror,
+            menuBarVisibility: adapter.menuBarVisibilityMode(),
+            keyboardBacklight: adapter.keyboardBacklightStatus(),
+            autoBrightnessDisplayKey: adapter.autoBrightnessDisplayKey,
+            displayMirrorSummary: adapter.displayMirrorSummary
+        )
     }
 
     func syncFromSystem() {
-        let next = DisplayFeaturesState(
-            autoBrightness: adapter.autoBrightnessStatus(),
-            trueTone: adapter.trueToneStatus(),
-            nightShift: adapter.nightShiftStatus(),
-            displayMirror: adapter.displayMirrorStatus(),
-            menuBarVisibility: adapter.menuBarVisibilityMode(),
-            keyboardBacklight: adapter.keyboardBacklightStatus()
-        )
+        let next = Self.readState(adapter)
         guard next != state else { return }
         state = next
         onChange?(next)
     }
 
     func setAutoBrightness(_ enabled: Bool) {
+        let key = state.autoBrightnessDisplayKey
         syncFromSystem()
-        guard state.autoBrightness.canToggle else { return }
-        let ok = adapter.setAutoBrightness(enabled)
+        guard state.autoBrightness.canToggle, state.autoBrightnessDisplayKey == key else { return }
+        let ok = adapter.setAutoBrightness(enabled, matching: key)
         syncFromSystem()
         if !ok {
             onError?("无法更改自动亮度调节", "系统未能更新自动亮度设置，请稍后重试。")
@@ -714,12 +876,12 @@ final class DisplayFeaturesController {
     }
 
     func setDisplayMirror(_ enabled: Bool) {
-        syncFromSystem()
+        // Keep the plan last shown to the user until the adapter revalidates it.
         guard state.displayMirror.canToggle else { return }
         let ok = adapter.setDisplayMirror(enabled)
         syncFromSystem()
         if !ok {
-            onError?("无法切换屏幕镜像", "系统未能更新显示器镜像配置，请稍后重试。")
+            onError?("无法切换屏幕镜像", adapter.mirrorError ?? "系统未能更新显示器镜像配置，请稍后重试。")
         }
     }
 
@@ -733,50 +895,66 @@ final class DisplayFeaturesController {
     }
 
     func setKeyboardBrightness(_ value: Double) {
-        guard state.keyboardBacklight.supported else { return }
+        guard state.keyboardBacklight.supported, value.isFinite else { return }
+        keyboardChangeID &+= 1
+        keyboardReadback?.cancel()
+        adapter.cancelPendingKeyboardChange()
         lastManualKeyboardDragAt = Date()
         let clamped = min(1.0, max(0.0, value))
-        var nextAutoEnabled = state.keyboardBacklight.autoBrightnessEnabled
-        if nextAutoEnabled {
-            _ = adapter.setKeyboardAutoBrightness(false)
-            nextAutoEnabled = false
+        let wasAuto = state.keyboardBacklight.autoBrightnessEnabled
+        if wasAuto && !adapter.setKeyboardAutoBrightness(false) {
+            syncKeyboard()
+            onError?("无法切换手动背光", "自动背光未能关闭，已保留原设置。")
+            return
         }
-        let nextStatus = KeyboardBacklightStatus(
-            supported: state.keyboardBacklight.supported,
-            brightness: clamped,
+        guard adapter.setKeyboardBrightness(clamped) else {
+            if wasAuto { setKeyboardAutoBrightness(true) }
+            syncKeyboard()
+            onError?("无法调节键盘背光", "请检查键盘连接后再试。")
+            return
+        }
+        let next = KeyboardBacklightStatus(
+            supported: true, brightness: clamped,
             autoBrightnessSupported: state.keyboardBacklight.autoBrightnessSupported,
-            autoBrightnessEnabled: nextAutoEnabled,
-            isSaturated: state.keyboardBacklight.isSaturated
+            autoBrightnessEnabled: false, isSaturated: state.keyboardBacklight.isSaturated
         )
-        if state.keyboardBacklight != nextStatus {
-            state.keyboardBacklight = nextStatus
+        if state.keyboardBacklight != next {
+            state.keyboardBacklight = next
             onChange?(state)
         }
-        _ = adapter.setKeyboardBrightness(clamped)
+        scheduleKeyboardReadback(after: 0.18)
+    }
+
+    private func scheduleKeyboardReadback(after interval: TimeInterval) {
+        keyboardReadback?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.syncKeyboard() }
+        keyboardReadback = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     func setKeyboardAutoBrightness(_ enabled: Bool) {
         lastManualKeyboardDragAt = .distantPast
-        syncFromSystem()
+        keyboardReadback?.cancel()
+        keyboardChangeID &+= 1
+        let id = keyboardChangeID
+        adapter.cancelPendingKeyboardChange()
+        syncKeyboard()
         guard state.keyboardBacklight.supported, state.keyboardBacklight.autoBrightnessSupported else { return }
-        let ok = adapter.setKeyboardAutoBrightness(enabled)
-        syncFromSystem()
-        if ok && enabled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.syncFromSystem()
+        adapter.setKeyboardAutoBrightness(enabled) { [weak self] ok in
+            guard let self, id == self.keyboardChangeID else { return }
+            self.syncKeyboard()
+            if !ok {
+                self.onError?("无法更改键盘自动背光", "系统未能更新键盘背光自动调节设置，请稍后重试。")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
-                self?.syncFromSystem()
-            }
-        }
-        if !ok {
-            onError?("无法更改键盘自动背光", "系统未能更新键盘背光自动调节设置，请稍后重试。")
+            self.scheduleKeyboardReadback(after: enabled ? 0.65 : 0.2)
         }
     }
 
     func sleepDisplays() {
-        if !adapter.sleepDisplays() {
-            onError?("无法息屏", "系统未能执行显示器休眠指令，请稍后重试。")
+        adapter.sleepDisplays { [weak self] success in
+            if !success {
+                self?.onError?("无法息屏", "系统未能执行显示器休眠指令，请稍后重试。")
+            }
         }
     }
 }

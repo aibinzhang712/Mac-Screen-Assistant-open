@@ -2,19 +2,20 @@ import AppKit
 import SwiftUI
 
 private struct DesktopPanelVibrancyView: NSViewRepresentable {
-    let isDark: Bool
+    let appAppearance: AppAppearanceMode
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .popover
         view.blendingMode = .behindWindow
         view.state = .active
-        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        view.appearance = appAppearance.windowAppearance
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        let appearance = appAppearance.windowAppearance
+        if nsView.appearance != appearance { nsView.appearance = appearance }
     }
 }
 
@@ -92,6 +93,7 @@ private struct DesktopTileButtonStyle: ButtonStyle {
 private struct ControlCenterBrightnessSlider: View {
     let displayName: String
     let value: Double
+    let liveValue: () -> Double
     let isKeyboard: Bool
     let isDarkWindow: Bool
     let reduceMotion: Bool
@@ -199,7 +201,7 @@ private struct ControlCenterBrightnessSlider: View {
                             Haptics.tick()
                         }
                         hitEdge.value = atEdge
-                        onChange(next)
+                        if next != liveValue() { onChange(next) }
                     }
                     .onEnded { _ in
                         isDragging.value = false
@@ -209,7 +211,7 @@ private struct ControlCenterBrightnessSlider: View {
         }
         .frame(height: trackHeight)
         .background(
-            SliderScrollWheelCatcher(value: clamped, onValueChange: onChange)
+            SliderScrollWheelCatcher(liveValue: liveValue, onValueChange: onChange)
         )
         .onHover { isHovered.value = $0 }
         .animation(DSMotion.press(reduceMotion), value: isDragging.value)
@@ -218,11 +220,14 @@ private struct ControlCenterBrightnessSlider: View {
         .accessibilityLabel("\(displayName) 亮度")
         .accessibilityValue("\(Int((clamped * 100).rounded()))%")
         .accessibilityAdjustableAction { direction in
+            let clamped = DisplayBrightnessMath.clamp(liveValue())
             switch direction {
             case .increment:
-                onChange(DisplayBrightnessMath.stepped(clamped, isUp: true))
+                let next = DisplayBrightnessMath.stepped(clamped, isUp: true)
+                if next != clamped { onChange(next) }
             case .decrement:
-                onChange(DisplayBrightnessMath.stepped(clamped, isUp: false))
+                let next = DisplayBrightnessMath.stepped(clamped, isUp: false)
+                if next != clamped { onChange(next) }
             @unknown default:
                 break
             }
@@ -562,7 +567,7 @@ private struct DesktopTheaterModuleCard: View {
                 )
                 .padding(.trailing, 14)
             }
-            .help("一键切换观影模式：开启深色与常亮，关闭原彩、夜览、自动亮度与键盘背光并全屏隐藏菜单栏")
+            .help("观影时联动可用的显示设置与屏幕常亮，全屏时隐藏菜单栏")
 
             Rectangle()
                 .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
@@ -701,48 +706,19 @@ private struct DesktopFooterPillButton: View {
 }
 
 private struct DesktopControlCenterContentView: View {
-    @ObservedObject var state: SettingsState
+    let state: SettingsState
+    @ObservedObject var updates: ControlSurfaceUpdates
     let isDark: Bool
     let reduceTransparency: Bool
     let reduceMotion: Bool
+
+    let compact: Bool
 
     private var skyCyanColors: [Color] {
         [
             Color(red: 0.14, green: 0.68, blue: 0.96),
             Color(red: 0.06, green: 0.50, blue: 0.88)
         ]
-    }
-
-    private func keepAwakeSubtitle(now: Date) -> String {
-        guard state.awake else { return "已关闭" }
-        guard let expiresAt = state.awakeExpiresAt else {
-            return KeepAwakeFormat.presetLabel(state.awakeDuration)
-        }
-        let totalMinutes = Int(ceil(max(0, expiresAt.timeIntervalSince(now)) / 60))
-        if totalMinutes < 60 {
-            return "剩 \(max(1, totalMinutes)) 分"
-        }
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
-        return minutes == 0 ? "剩 \(hours) 小时" : String(format: "剩 %d:%02d", hours, minutes)
-    }
-
-    private var menuBarHintText: String {
-        switch state.menuBarVisibility {
-        case .alwaysShown: return "常驻显示"
-        case .fullScreenOnly: return "全屏隐藏"
-        case .alwaysHidden: return "自动隐藏"
-        case .desktopOnly: return "仅桌面隐藏"
-        }
-    }
-
-    private var selectedMenuBarIndex: Int? {
-        switch state.menuBarVisibility {
-        case .alwaysShown: return 0
-        case .fullScreenOnly: return 1
-        case .alwaysHidden: return 2
-        case .desktopOnly: return nil
-        }
     }
 
     private var headerSection: some View {
@@ -786,7 +762,7 @@ private struct DesktopControlCenterContentView: View {
                         .fill(DSAccent.green(isDark))
                         .frame(width: 6.5, height: 6.5)
 
-                    Text("运行中")
+                    Text(state.listenerLabel)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(DSTint.success.text(isDark))
                 }
@@ -805,18 +781,14 @@ private struct DesktopControlCenterContentView: View {
             } else {
                 Button {
                     Haptics.tap()
-                    if state.permissionGranted {
-                        state.recheck()
-                    } else {
-                        state.permissions()
-                    }
+                    state.resolveListenerIssue()
                 } label: {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(Color.orange)
                             .frame(width: 6.5, height: 6.5)
 
-                        Text(state.permissionGranted ? "未就绪 · 重新检测" : "待授权 · 点击配置")
+                        Text(state.listenerLabel + " · " + state.listenerAction)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(DSTint.warning.text(isDark))
                     }
@@ -842,66 +814,70 @@ private struct DesktopControlCenterContentView: View {
     @ViewBuilder
     private var displaySlidersList: some View {
         let rows = VStack(spacing: 12) {
-            ForEach(Array(state.displays.enumerated()), id: \.element.id) { index, display in
+            ForEach(Array(state.displays.enumerated()), id: \.element.id) { index, item in
                 if index > 0 {
                     Rectangle()
                         .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
                         .frame(height: 0.5)
                 }
 
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 6) {
-                        Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(DSText.secondary(isDark))
-
-                        Text(display.name)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(DSText.primary(isDark))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if display.mode != .native {
-                            Text(display.mode.shortLabel)
-                                .font(DSFont.chip)
+                BrightnessContent(updates: updates.row(.display(item.id))) {
+                    let display = state.currentDisplay(item)
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Image(systemName: display.isBuiltin ? "laptopcomputer" : "display")
+                                .font(.system(size: 13, weight: .regular))
                                 .foregroundStyle(DSText.secondary(isDark))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
+
+                            Text(display.name)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(DSText.primary(isDark))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            if display.mode != .native {
+                                Text(display.modeShortLabel)
+                                    .font(DSFont.chip)
+                                    .foregroundStyle(DSText.secondary(isDark))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06))
+                                    )
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .help(display.modeHelp)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Text(display.percentageText)
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(DSText.secondary(isDark))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06))
+                                    Capsule(style: .continuous)
+                                        .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
                                 )
-                                .fixedSize(horizontal: true, vertical: false)
-                                .help(display.mode.label)
                         }
 
-                        Spacer(minLength: 6)
-
-                        Text(display.percentageText)
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(DSText.secondary(isDark))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
-                            )
-                    }
-
-                    ControlCenterBrightnessSlider(
-                        displayName: display.name,
-                        value: display.brightness,
-                        isKeyboard: false,
-                        isDarkWindow: isDark,
-                        reduceMotion: reduceMotion
-                    ) { nextValue in
-                        state.setDisplayBrightness(display.id, nextValue)
+                        ControlCenterBrightnessSlider(
+                            displayName: display.name,
+                            value: display.brightness,
+                            liveValue: { state.currentDisplay(item).brightness },
+                            isKeyboard: false,
+                            isDarkWindow: isDark,
+                            reduceMotion: reduceMotion
+                        ) { nextValue in
+                            state.setDisplayBrightness(display.id, nextValue)
+                        }
                     }
                 }
             }
         }
 
-        if state.displays.count > 2 {
+        if !compact && state.displays.count > 2 {
             ScrollView(.vertical, showsIndicators: false) {
                 rows
             }
@@ -932,53 +908,56 @@ private struct DesktopControlCenterContentView: View {
                             .frame(height: 0.5)
                     }
 
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(DSText.secondary(isDark))
+                    BrightnessContent(updates: updates.row(.keyboard)) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "keyboard")
+                                    .font(.system(size: 13, weight: .regular))
+                                    .foregroundStyle(DSText.secondary(isDark))
 
-                            Text("键盘背光")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(DSText.primary(isDark))
+                                Text("键盘背光")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(DSText.primary(isDark))
 
-                            if state.keyboardBacklight.autoBrightnessSupported {
-                                KeyboardModeSwitch(
-                                    isAuto: state.keyboardBacklight.autoBrightnessEnabled,
-                                    isDark: isDark,
-                                    reduceMotion: reduceMotion,
-                                    isCompact: true,
-                                    onSelectAuto: state.setKeyboardAutoBrightness
-                                )
+                                if state.keyboardBacklight.autoBrightnessSupported {
+                                    KeyboardModeSwitch(
+                                        isAuto: state.keyboardBacklight.autoBrightnessEnabled,
+                                        isDark: isDark,
+                                        reduceMotion: reduceMotion,
+                                        isCompact: true,
+                                        onSelectAuto: state.setKeyboardAutoBrightness
+                                    )
+                                }
+
+                                Spacer(minLength: 4)
+
+                                if state.keyboardBacklight.autoBrightnessEnabled && state.keyboardBacklight.isSaturated && state.keyboardBacklight.brightness <= 0.01 {
+                                    Text("光线充足")
+                                        .font(DSFont.chip)
+                                        .foregroundStyle(DSText.tertiary(isDark))
+                                }
+
+                                Text("\(Int((DisplayBrightnessMath.clamp(state.keyboardBacklight.brightness) * 100).rounded()))%")
+                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(DSText.secondary(isDark))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
+                                    )
                             }
 
-                            Spacer(minLength: 4)
-
-                            if state.keyboardBacklight.autoBrightnessEnabled && state.keyboardBacklight.isSaturated && state.keyboardBacklight.brightness <= 0.01 {
-                                Text("光线充足")
-                                    .font(DSFont.chip)
-                                    .foregroundStyle(DSText.tertiary(isDark))
+                            ControlCenterBrightnessSlider(
+                                displayName: "键盘背光",
+                                value: state.keyboardBacklight.brightness,
+                                liveValue: { state.keyboardBacklight.brightness },
+                                isKeyboard: true,
+                                isDarkWindow: isDark,
+                                reduceMotion: reduceMotion
+                            ) { nextValue in
+                                state.setKeyboardBrightness(nextValue)
                             }
-
-                            Text("\(Int((DisplayBrightnessMath.clamp(state.keyboardBacklight.brightness) * 100).rounded()))%")
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(DSText.secondary(isDark))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
-                                )
-                        }
-
-                        ControlCenterBrightnessSlider(
-                            displayName: "键盘背光",
-                            value: state.keyboardBacklight.brightness,
-                            isKeyboard: true,
-                            isDarkWindow: isDark,
-                            reduceMotion: reduceMotion
-                        ) { nextValue in
-                            state.setKeyboardBrightness(nextValue)
                         }
                     }
                 }
@@ -1003,19 +982,15 @@ private struct DesktopControlCenterContentView: View {
 
                 Spacer(minLength: 6)
 
-                Text(menuBarHintText)
+                Text(state.menuBarVisibility.panelTitle)
                     .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(DSText.secondary(isDark))
                     .lineLimit(1)
             }
 
             TactileSegmentedControl(
-                segments: [
-                    TactileSegmentedControl.Segment(title: "常驻显示"),
-                    TactileSegmentedControl.Segment(title: "仅全屏隐藏"),
-                    TactileSegmentedControl.Segment(title: "自动隐藏")
-                ],
-                selectedIndex: selectedMenuBarIndex,
+                segments: MenuBarVisibilityMode.panelSegments,
+                selectedIndex: state.menuBarVisibility.panelIndex,
                 isEnabled: true,
                 tint: .brightness,
                 isDark: isDark,
@@ -1024,13 +999,7 @@ private struct DesktopControlCenterContentView: View {
                 trackHeight: 28,
                 fixedWidth: nil
             ) { index in
-                let nextMode: MenuBarVisibilityMode
-                switch index {
-                case 0: nextMode = .alwaysShown
-                case 1: nextMode = .fullScreenOnly
-                default: nextMode = .alwaysHidden
-                }
-                state.setMenuBarVisibility(nextMode)
+                state.setMenuBarVisibility(MenuBarVisibilityMode.panelModes[index])
             }
         }
         .padding(.horizontal, 14)
@@ -1152,12 +1121,11 @@ private struct DesktopControlCenterContentView: View {
                 ) {
                     state.setAwake(!state.awake)
                 } subtitle: {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text(keepAwakeSubtitle(now: context.date))
-                            .font(subtitleFont)
-                            .foregroundStyle(DSText.secondary(isDark))
-                            .lineLimit(1)
-                    }
+                    AwakeStatusText(state, surface: .desktop, visible: updates.isVisible)
+                        .equatable()
+                        .font(subtitleFont)
+                        .foregroundStyle(DSText.secondary(isDark))
+                        .lineLimit(1)
                 } accessory: {
                     DesktopDurationTrigger(
                         isAwake: state.awake,
@@ -1180,17 +1148,15 @@ private struct DesktopControlCenterContentView: View {
                 ) {
                     state.setDisplayMirror(!state.displayMirror.enabled)
                 } subtitle: {
-                    Text(
-                        state.displayMirror.canToggle
-                            ? (state.displayMirror.enabled ? "镜像同步" : "扩展桌面")
-                            : "仅单屏"
-                    )
-                    .font(subtitleFont)
-                    .foregroundStyle(state.displayMirror.canToggle ? DSText.secondary(isDark) : DSText.tertiary(isDark))
-                    .lineLimit(1)
+                    Text(state.mirrorLabel)
+                        .font(subtitleFont)
+                        .foregroundStyle(state.displayMirror.canToggle ? DSText.secondary(isDark) : DSText.tertiary(isDark))
+                        .lineLimit(1)
                 } accessory: {
                     EmptyView()
                 }
+                .help(state.mirrorExplanation)
+                .accessibilityHint(state.mirrorExplanation)
             }
 
             windowMaximizeBar
@@ -1198,7 +1164,7 @@ private struct DesktopControlCenterContentView: View {
             HStack(spacing: 10) {
                 DesktopActionBentoTile(
                     title: "屏幕清洁",
-                    subtitle: state.ready ? "防误触擦屏" : "需辅助功能",
+                    subtitle: state.ready ? "防误触擦屏" : state.listenerLabel,
                     systemImage: "sparkles",
                     tint: .clean,
                     isEnabled: state.ready,
@@ -1207,11 +1173,11 @@ private struct DesktopControlCenterContentView: View {
                     reduceMotion: reduceMotion,
                     action: state.clean
                 )
-                .help(state.ready ? "进入屏幕清洁模式，长按按钮退出" : "请先开启辅助功能权限")
+                .help(state.ready ? "进入屏幕清洁模式，长按按钮退出" : state.listenerIssue)
 
                 DesktopActionBentoTile(
                     title: "立即息屏",
-                    subtitle: "熄屏保后台",
+                    subtitle: "关闭显示器",
                     systemImage: "moon.zzz",
                     tint: .night,
                     isEnabled: true,
@@ -1220,7 +1186,7 @@ private struct DesktopControlCenterContentView: View {
                     reduceMotion: reduceMotion,
                     action: state.sleepDisplays
                 )
-                .help("立即关闭显示器，移动鼠标或按键唤醒")
+                .help(state.sleepExplanation)
             }
         }
     }
@@ -1278,7 +1244,7 @@ private struct DesktopControlCenterContentView: View {
         .frame(maxWidth: .infinity, minHeight: 48, maxHeight: .infinity, alignment: .leading)
         .background(DesktopModuleCardSurface(isDark: isDark, reduceTransparency: reduceTransparency, cornerRadius: 15))
         .opacity(state.ready ? 1.0 : 0.65)
-        .help(state.ready ? "按 Command + 回车将当前窗口铺满屏幕，再次按下恢复原尺寸" : "需要辅助功能权限后方可使用")
+        .help(state.ready ? "按 Command + 回车铺满当前窗口，重复按下保持最大化" : state.listenerIssue)
     }
 
     private var footerSection: some View {
@@ -1300,15 +1266,16 @@ private struct DesktopControlCenterContentView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 5) {
-                    KeycapGroup(keys: ["Esc"], isDark: isDark)
-                    Text("或点击外部收起 · 滑杆支持滚轮微调")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(DSText.tertiary(isDark))
-                        .lineLimit(1)
+                if !compact {
+                    HStack(spacing: 5) {
+                        KeycapGroup(keys: ["Esc"], isDark: isDark)
+                        Text("或点击外部收起 · 滑杆支持滚轮微调")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(DSText.tertiary(isDark))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
                 }
-
-                Spacer(minLength: 8)
 
                 DesktopFooterPillButton(
                     title: "退出",
@@ -1322,55 +1289,66 @@ private struct DesktopControlCenterContentView: View {
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerSection
+    private var leftColumn: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            brightnessConsoleCard
+            DesktopTheaterModuleCard(
+                isTheaterActive: state.theaterMode,
+                isAutoFullScreen: state.autoTheaterFullScreen,
+                isDark: isDark,
+                reduceTransparency: reduceTransparency,
+                reduceMotion: reduceMotion,
+                onToggleTheater: { state.setTheaterMode(!state.theaterMode) },
+                onToggleAutoFullScreen: state.setAutoTheaterFullScreen
+            )
+            if !compact { Spacer(minLength: 0) }
+            menuBarCard
+        }
+    }
 
+    @ViewBuilder private var controls: some View {
+        if compact {
+            VStack(spacing: 10) {
+                leftColumn
+                rightBentoColumn
+            }
+        } else {
             HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 10) {
-                    brightnessConsoleCard
-
-                    DesktopTheaterModuleCard(
-                        isTheaterActive: state.theaterMode,
-                        isAutoFullScreen: state.autoTheaterFullScreen,
-                        isDark: isDark,
-                        reduceTransparency: reduceTransparency,
-                        reduceMotion: reduceMotion,
-                        onToggleTheater: { state.setTheaterMode(!state.theaterMode) },
-                        onToggleAutoFullScreen: state.setAutoTheaterFullScreen
-                    )
-
-                    Spacer(minLength: 0)
-
-                    menuBarCard
-                }
-                .frame(width: 352)
-                .frame(maxHeight: .infinity)
-
+                leftColumn
+                    .frame(width: 352)
+                    .frame(maxHeight: .infinity)
                 rightBentoColumn
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .fixedSize(horizontal: false, vertical: true)
-
-            footerSection
         }
-        .padding(.horizontal, 20)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            headerSection.fixedSize(horizontal: false, vertical: true)
+            PanelScrollRegion { controls }
+            footerSection.fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, compact ? 12 : 20)
         .padding(.vertical, 16)
     }
 }
 
 struct CenteredQuickControlSurfaceView: View {
-    @ObservedObject var state: SettingsState
+    let state: SettingsState
+    var panelWidth: CGFloat = DSLayout.centerQuickPanelWidth
+    var maxPanelHeight: CGFloat = 900
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let isDark = state.isDarkWindow
+        let isDark = state.appAppearance.resolvesToDark(systemIsDark: colorScheme == .dark)
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
 
         ZStack {
             if !reduceTransparency {
-                DesktopPanelVibrancyView(isDark: isDark)
+                DesktopPanelVibrancyView(appAppearance: state.appAppearance)
             }
 
             LinearGradient(
@@ -1395,13 +1373,15 @@ struct CenteredQuickControlSurfaceView: View {
 
             DesktopControlCenterContentView(
                 state: state,
+                updates: state.desktopUpdates,
                 isDark: isDark,
                 reduceTransparency: reduceTransparency,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                compact: panelWidth < DSLayout.centerQuickPanelWidth
             )
         }
-        .frame(width: DSLayout.centerQuickPanelWidth)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: panelWidth)
+        .frame(maxHeight: maxPanelHeight)
         .clipShape(shape)
         .overlay(
             shape.strokeBorder(
@@ -1421,6 +1401,6 @@ struct CenteredQuickControlSurfaceView: View {
                 lineWidth: 0.5
             )
         )
-        .environment(\.colorScheme, isDark ? .dark : .light)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isDark)
     }
 }

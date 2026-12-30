@@ -4,39 +4,21 @@ func check(_ condition: Bool, _ message: String = "Assertion failed") {
     precondition(condition, message)
 }
 
-// 1. AppAppearanceMode persistence, legacy migration, and resolution
+// 1. Retire the old window preference without changing unrelated defaults.
 let suiteName = "com.local.nativebrightness.appearance-tests.\(UUID().uuidString)"
 guard let defaults = UserDefaults(suiteName: suiteName) else {
     fatalError("Unable to create isolated UserDefaults suite")
 }
 defer { defaults.removePersistentDomain(forName: suiteName) }
-
-check(AppAppearanceMode.load(from: defaults) == .system, "Missing preference should default to .system")
-
-defaults.set("light", forKey: AppAppearanceMode.defaultsKey)
-check(AppAppearanceMode.load(from: defaults) == .light, "Legacy light value should load as .light")
-
-defaults.set("dark", forKey: AppAppearanceMode.defaultsKey)
-check(AppAppearanceMode.load(from: defaults) == .dark, "Legacy dark value should load as .dark")
-
-defaults.set("unexpected-value", forKey: AppAppearanceMode.defaultsKey)
-check(AppAppearanceMode.load(from: defaults) == .system, "Unknown value should fall back to .system")
-
-for mode in AppAppearanceMode.allCases {
-    mode.save(to: defaults)
-    check(AppAppearanceMode.load(from: defaults) == mode, "Round-trip persistence failed for \(mode)")
-}
-
-check(!AppAppearanceMode.light.resolvesToDark(systemIsDark: false))
-check(!AppAppearanceMode.light.resolvesToDark(systemIsDark: true))
+defaults.set("light", forKey: "windowAppearance")
+defaults.set(true, forKey: "other")
+AppAppearanceMode.migrateLegacyPreference(in: defaults)
+AppAppearanceMode.migrateLegacyPreference(in: defaults)
+check(defaults.object(forKey: "windowAppearance") == nil)
+check(defaults.bool(forKey: "other"))
 check(!AppAppearanceMode.system.resolvesToDark(systemIsDark: false))
 check(AppAppearanceMode.system.resolvesToDark(systemIsDark: true))
-check(AppAppearanceMode.dark.resolvesToDark(systemIsDark: false))
-check(AppAppearanceMode.dark.resolvesToDark(systemIsDark: true))
-
 check(AppAppearanceMode.system.windowAppearance == nil)
-check(AppAppearanceMode.light.windowAppearance?.name == .aqua)
-check(AppAppearanceMode.dark.windowAppearance?.name == .darkAqua)
 
 // 2. SystemDarkModeError classification
 check(
@@ -285,4 +267,4 @@ do {
     check(errors == [.executionFailed("turn-off failed")])
 }
 
-print("PASS: appearance persistence, error classification, optimistic sync, coalescing, and rollback verified")
+print("PASS: appearance migration, error classification, optimistic sync, coalescing, and rollback verified")

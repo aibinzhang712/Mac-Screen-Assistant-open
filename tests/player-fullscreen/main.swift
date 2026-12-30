@@ -4,6 +4,67 @@ func check(_ condition: Bool, _ message: String = "Assertion failed") {
     precondition(condition, message)
 }
 
+// Synthetic sessions only. No NSWorkspace or AX calls are needed for these scenarios.
+func player(_ pid: pid_t, launch: TimeInterval = 1000) -> PlayerSession {
+    PlayerSession(pid: pid, bundleID: "test.player", launchedAt: Date(timeIntervalSince1970: launch))
+}
+
+final class CountingPlayerDetector: PlayerFullScreenDetecting {
+    var sessions: Set<PlayerSession> = []
+    var fullScreen: Set<pid_t> = []
+    var scans = 0
+    var requests: [Set<pid_t>] = []
+    var holdNext = false
+    var pending: (() -> Void)?
+    var heldQuery: PlayerWindowQuery?
+
+    func runningSessions() -> Set<PlayerSession> {
+        scans += 1
+        return sessions
+    }
+
+    func fetchFullScreenPIDs(for candidates: Set<PlayerSession>, query: PlayerWindowQuery,
+                             completion: @escaping (Set<pid_t>) -> Void) {
+        let ids = Set(candidates.map(\.pid))
+        requests.append(ids)
+        let result = fullScreen.intersection(ids)
+        if holdNext {
+            holdNext = false
+            heldQuery = query
+            pending = { completion(result) }
+        } else {
+            completion(result)
+        }
+    }
+}
+
+// Isolated call-count measurement. No live applications, screens, notification
+// observers, sleep transitions or functional test cases participate in this mode.
+if CommandLine.arguments.contains("--measure-screen-sleep") {
+    let name = "com.local.nativebrightness.measure.player.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    let detector = CountingPlayerDetector()
+    detector.sessions = [player(71)]
+    let monitor = PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                         isTheaterModeActive: { false }, setTheaterMode: { _ in })
+    for _ in 0..<40 { monitor.evaluateNow() }
+    let awake = detector.requests.count
+    let initialScans = detector.scans
+    monitor.setScreensAsleep(true)
+    for _ in 0..<40 { monitor.evaluateNow() }
+    let asleep = detector.requests.count - awake
+    let sleepScans = detector.scans - initialScans
+    monitor.setScreensAsleep(false)
+    let wake = detector.requests.count - awake - asleep
+    let wakeScans = detector.scans - initialScans - sleepScans
+    for _ in 0..<10 { monitor.setScreensAsleep(false) }
+    let repeated = detector.requests.count - awake - asleep - wake
+    monitor.stop()
+    defaults.removePersistentDomain(forName: name)
+    print("simulated_polls_per_phase=40 awake_queries=\(awake) asleep_queries=\(asleep) asleep_inventory_scans=\(sleepScans) wake_queries=\(wake) wake_inventory_scans=\(wakeScans) duplicate_wake_queries=\(repeated)")
+    exit(0)
+}
+
 // 1. MediaPlayerMatcher recognizes Apple, international, and Chinese players without false positives
 do {
     // Positive cases
@@ -165,18 +226,13 @@ do {
     check(coordinator.autoActivatedTheater == false)
 }
 
-// 6. PlayerFullScreenMonitor integration: auto state change is not misread as manual, while user turn-off suppresses until quit
+// 6. PlayerFullScreenMonitor integration: auto state changes, suppression and quitting.
 do {
-    final class MockDetector: PlayerFullScreenDetecting {
-        var snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [], fullScreenPlayerPIDs: [])
-        func currentSnapshot() -> PlayerFullScreenSnapshot { snapshot }
-    }
-
     let suiteName = "com.local.nativebrightness.test.player.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let detector = MockDetector()
+    let detector = CountingPlayerDetector()
     var theaterActive = false
     var monitor: PlayerFullScreenMonitor!
     monitor = PlayerFullScreenMonitor(
@@ -194,33 +250,208 @@ do {
     let pidB: pid_t = 6002
 
     // Enter fullscreen -> auto turns on
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [pidA], fullScreenPlayerPIDs: [pidA])
+    detector.sessions = [player(pidA)]
+    detector.fullScreen = [pidA]
     monitor.evaluateNow()
     check(theaterActive == true)
 
     // Exit fullscreen / switch space while pidA runs -> stays on
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [pidA], fullScreenPlayerPIDs: [])
+    detector.fullScreen = []
     monitor.evaluateNow()
     check(theaterActive == true)
 
     // User manually turns off Theater Mode -> stays off even if pidA re-enters fullscreen
     theaterActive = false
     monitor.notifyTheaterModeManuallyChanged(isActive: false)
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [pidA], fullScreenPlayerPIDs: [pidA])
+    detector.fullScreen = [pidA]
     monitor.evaluateNow()
     check(theaterActive == false)
 
     // pidA quits -> clears suppression, then pidB enters fullscreen -> turns back on
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [], fullScreenPlayerPIDs: [])
+    check(monitor.updateInventory(for: .terminated(pidA)))
     monitor.evaluateNow()
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [pidB], fullScreenPlayerPIDs: [pidB])
+    check(monitor.updateInventory(for: .launched(player(pidB))))
+    detector.fullScreen = [pidB]
     monitor.evaluateNow()
     check(theaterActive == true)
 
     // pidB quits -> auto turns off Theater Mode
-    detector.snapshot = PlayerFullScreenSnapshot(runningPlayerPIDs: [], fullScreenPlayerPIDs: [])
+    check(monitor.updateInventory(for: .terminated(pidB)))
     monitor.evaluateNow()
     check(theaterActive == false)
+}
+
+// 7. An idle second player can still trigger after a manual stop.
+do {
+    let c = PlayerFullScreenCoordinator()
+    let first = PlayerFullScreenSnapshot(runningPlayerPIDs: [10, 20], fullScreenPlayerPIDs: [10])
+    check(c.evaluate(snapshot: first, isTheaterModeActive: false) == true)
+    c.recordManualTurnOff(snapshot: first)
+    check(c.suppressedPlayerPIDs == [10])
+    let next = PlayerFullScreenSnapshot(runningPlayerPIDs: [10, 20], fullScreenPlayerPIDs: [20])
+    check(c.evaluate(snapshot: next, isTheaterModeActive: false) == true)
+}
+
+// 8. A restarted monitor verifies PID, bundle and launch date; disabling
+// automatic control closes only a session the monitor owns.
+do {
+    let name = "com.local.nativebrightness.test.session.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let detector = CountingPlayerDetector()
+    detector.sessions = [player(7)]
+    detector.fullScreen = [7]
+    var active = false
+    func monitor() -> PlayerFullScreenMonitor {
+        PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                isTheaterModeActive: { active }, setTheaterMode: { active = $0 })
+    }
+    let first = monitor()
+    first.evaluateNow()
+    check(active)
+    let next = monitor()
+    check(next.resumeAutomaticSession())
+    detector.sessions = [player(7, launch: 1060)]
+    check(!monitor().resumeAutomaticSession())
+    next.isEnabled = false
+    check(!active)
+    active = true
+    let manual = monitor()
+    manual.isEnabled = true
+    manual.isEnabled = false
+    check(active)
+}
+
+// 9. Idle switches, windowed polling, tracked sessions and manual suppression.
+// Count detector calls directly instead of relying on elapsed time or real apps.
+do {
+    let name = "com.local.nativebrightness.test.cost.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let detector = CountingPlayerDetector()
+    var active = false
+    let monitor = PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                          isTheaterModeActive: { active }, setTheaterMode: { active = $0 })
+    monitor.evaluateNow()
+    for _ in 0..<500 {
+        check(!monitor.updateInventory(for: .activated(99)))
+        check(!monitor.updateInventory(for: .changedSpace))
+    }
+    check(detector.scans == 1 && detector.requests.isEmpty)
+
+    check(monitor.updateInventory(for: .launched(player(1))))
+    for _ in 0..<40 { monitor.evaluateNow() }
+    check(!active && detector.requests.count == 40 && detector.scans == 1)
+    detector.fullScreen = [1]
+    monitor.evaluateNow()
+    check(active && detector.requests.count == 41 && detector.scans == 1)
+    for _ in 0..<500 {
+        check(!monitor.updateInventory(for: .activated(1)))
+        check(!monitor.updateInventory(for: .changedSpace))
+        check(!monitor.updateInventory(for: .activated(99)))
+    }
+    check(detector.requests.count == 41 && detector.scans == 1)
+
+    // The second player may join, but no more window queries for the first.
+    check(monitor.updateInventory(for: .launched(player(2))))
+    detector.fullScreen = [2]
+    monitor.evaluateNow()
+    check(detector.requests.last == [2])
+    check(monitor.updateInventory(for: .terminated(1)))
+    monitor.evaluateNow()
+    check(active && detector.requests.count == 42)
+    active = false
+    monitor.notifyTheaterModeManuallyChanged(isActive: false)
+    check(!monitor.updateInventory(for: .activated(2)))
+    monitor.evaluateNow()
+    check(!active && detector.scans == 1 && detector.requests.count == 42)
+
+    // A wake refresh must remove suppression when a PID belongs to a new launch.
+    detector.sessions = [player(2, launch: 1100)]
+    check(monitor.updateInventory(for: .woke))
+    monitor.evaluateNow()
+    check(active && detector.scans == 2 && detector.requests.count == 43)
+    print("Simulated player monitor: 1 initial inventory scan, 0 idle/tracked window probes, 40 probes for 40 windowed polls, 1 wake rescan")
+}
+
+// 10. Old asynchronous detections cannot activate a terminated player.
+do {
+    let name = "com.local.nativebrightness.test.stale.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let detector = CountingPlayerDetector()
+    detector.sessions = [player(17)]
+    detector.fullScreen = [17]
+    detector.holdNext = true
+    var active = false
+    let monitor = PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                          isTheaterModeActive: { active }, setTheaterMode: { active = $0 })
+    monitor.evaluateNow()
+    check(monitor.updateInventory(for: .terminated(17)))
+    detector.pending?()
+    monitor.evaluateNow()
+    check(!active && detector.scans == 1 && detector.requests.count == 1)
+    monitor.isEnabled = false
+    check(!monitor.updateInventory(for: .launched(player(18))))
+    detector.sessions = [player(18)]
+    detector.fullScreen = [18]
+    monitor.isEnabled = true
+    check(active && detector.scans == 2 && detector.requests.last == [18])
+}
+
+// 11. A delayed pre-sleep response cannot displace a new wake query.
+do {
+    let name = "com.local.nativebrightness.test.sleep.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let detector = CountingPlayerDetector()
+    detector.sessions = [player(41)]
+    detector.fullScreen = [41]
+    detector.holdNext = true
+    var active = false
+    let monitor = PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                          isTheaterModeActive: { active }, setTheaterMode: { active = $0 })
+    monitor.evaluateNow()
+    let old = detector.pending
+    monitor.setScreensAsleep(true)
+    check(detector.heldQuery?.isCancelled == true)
+    check(!monitor.updateInventory(for: .changedSpace))
+    check(!monitor.updateInventory(for: .activated(41)))
+    check(!monitor.updateInventory(for: .woke))
+    monitor.evaluateNow()
+    check(detector.requests.count == 1)
+    detector.holdNext = true
+    monitor.setScreensAsleep(false)
+    monitor.setScreensAsleep(false)
+    old?()
+    check(!active && detector.requests.count == 2)
+    detector.pending?()
+    check(active)
+}
+
+// 12. Retain automatic mode until its last tracked process exits, even asleep.
+// New players are considered only on wake.
+do {
+    let name = "com.local.nativebrightness.test.sleepOwners.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let detector = CountingPlayerDetector()
+    detector.sessions = [player(51), player(52)]
+    detector.fullScreen = [51, 52]
+    var active = false
+    let monitor = PlayerFullScreenMonitor(detector: detector, defaults: defaults,
+                                          isTheaterModeActive: { active }, setTheaterMode: { active = $0 })
+    monitor.evaluateNow()
+    monitor.setScreensAsleep(true)
+    check(!monitor.updateInventory(for: .terminated(51)))
+    check(active)
+    check(!monitor.updateInventory(for: .launched(player(53))))
+    check(!monitor.updateInventory(for: .terminated(52)))
+    check(!active && detector.requests.count == 1)
+    detector.sessions = [player(53)]
+    detector.fullScreen = [53]
+    monitor.setScreensAsleep(false)
+    check(active && detector.requests.last == [53])
 }
 
 print("PASS: PlayerFullScreenMonitor tests")

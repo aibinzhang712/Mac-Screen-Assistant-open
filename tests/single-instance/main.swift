@@ -1,7 +1,7 @@
 import Foundation
 if CommandLine.arguments.count == 2 {
     let gate=try SingleInstance(lockURL:URL(fileURLWithPath:CommandLine.arguments[1]))
-    exit(gate.acquire() ? 0 : 2)
+    exit(try gate.acquire() ? 0 : 2)
 }
 let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 defer { try? FileManager.default.removeItem(at:root) }
@@ -13,7 +13,8 @@ func launch() throws -> Int32 {
     try process.run(); process.waitUntilExit(); return process.terminationStatus
 }
 var gate:SingleInstance?=try SingleInstance(lockURL:url)
-precondition(gate!.acquire())
+let acquired = try gate!.acquire()
+precondition(acquired)
 let denied=try launch(); precondition(denied == 2)
 withExtendedLifetime(gate) {}
 gate=nil

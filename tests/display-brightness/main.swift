@@ -76,31 +76,61 @@ final class MockDisplayAdapter: DisplaySystemAdapting {
     var shouldDDCWriteSucceed = true
     var ddcWrites: [(id: CGDirectDisplayID, value: UInt16)] = []
     var gammaCalls: [(id: CGDirectDisplayID, brightness: Double)] = []
-    var restoredGammaCount = 0
+    var restoredGammaIDs: [CGDirectDisplayID] = []
+    var preparedIDs: [CGDirectDisplayID] = []
+    var unresolved: Set<CGDirectDisplayID> = []
+    var nativeSupported = true
+    var nativeWriteOK = true
+    var gammaWriteOK = true
+    var nativeWriteCount = 0
+    var saveCount = 0
+    var preparationCount = 0
+    var probeCounts: [CGDirectDisplayID: Int] = [:]
+    var rangeAfterNextWrite: UInt16?
     var savedStorage: [String: Double] = ["ext-gamma-3": 0.5]
 
     func connectedScreens() -> [ConnectedScreenInfo] { screens }
-    func canChangeNativeBrightness(_ displayID: CGDirectDisplayID) -> Bool { displayID == 1 }
+    func canChangeNativeBrightness(_ displayID: CGDirectDisplayID) -> Bool { displayID == 1 && nativeSupported }
     func getNativeBrightness(_ displayID: CGDirectDisplayID) -> Double? { nativeBrightness[displayID] }
     func setNativeBrightness(_ displayID: CGDirectDisplayID, value: Double) -> Bool {
+        nativeWriteCount += 1
+        guard nativeWriteOK else { return false }
         nativeBrightness[displayID] = value
         return true
     }
-    func probeExternalDDC(for screen: ConnectedScreenInfo) -> (current: UInt16, max: UInt16)? {
-        ddcProbeResults[screen.id]
+    func prepareExternalDDC(for screens: [ConnectedScreenInfo], externalCount: Int) -> Set<CGDirectDisplayID> {
+        preparationCount += 1
+        preparedIDs = screens.map(\.id)
+        return unresolved
+    }
+    func probeExternalDDC(for screen: ConnectedScreenInfo, whileValid: () -> Bool) -> (current: UInt16, max: UInt16)? {
+        guard whileValid() else { return nil }
+        probeCounts[screen.id, default: 0] += 1
+        return ddcProbeResults[screen.id]
     }
     func writeExternalDDC(for displayID: CGDirectDisplayID, value: UInt16) -> Bool {
         ddcWrites.append((displayID, value))
+        if shouldDDCWriteSucceed, let current = ddcProbeResults[displayID] {
+            ddcProbeResults[displayID] = (current: value, max: rangeAfterNextWrite ?? current.max)
+            rangeAfterNextWrite = nil
+        }
         return shouldDDCWriteSucceed
     }
-    func applyGamma(for displayID: CGDirectDisplayID, brightness: Double) {
+    func applyGamma(for displayID: CGDirectDisplayID, brightness: Double) -> Bool {
         gammaCalls.append((displayID, brightness))
+        return gammaWriteOK
     }
-    func restoreAllGamma() {
-        restoredGammaCount += 1
+    func ownsGamma(for displayID: CGDirectDisplayID) -> Bool? { true }
+    func restoreGamma(for displayID: CGDirectDisplayID) -> Bool {
+        restoredGammaIDs.append(displayID)
+        return true
     }
+    func discardGamma(for displayID: CGDirectDisplayID) {}
     func loadSavedBrightness(for storageKey: String) -> Double? { savedStorage[storageKey] }
-    func saveBrightness(_ value: Double, for storageKey: String) { savedStorage[storageKey] = value }
+    func saveBrightness(_ value: Double, for storageKey: String) {
+        saveCount += 1
+        savedStorage[storageKey] = value
+    }
 }
 
 func pumpMainRunLoop(seconds: TimeInterval) {
@@ -128,6 +158,7 @@ do {
     // Native screen key event passes through with Shift+Option
     let nativeDisp = controller.handleBrightnessKey(isUp: true, isKeyDown: true, mouseLocation: NSPoint(x: 500, y: 500))
     check(nativeDisp == .passToSystemWithFineModifiers(displayID: 1), "Mouse on built-in should pass through")
+    check(controller.handleBrightnessKey(isUp: true, isKeyDown: false, mouseLocation: NSPoint(x: 2000, y: 500)) == nativeDisp)
 
     // External DDC screen key down steps +1/64 and shows HUD; key up consumes without double-stepping
     let ddcDown = controller.handleBrightnessKey(isUp: true, isKeyDown: true, mouseLocation: NSPoint(x: 2000, y: 500))
@@ -135,7 +166,7 @@ do {
         preconditionFailure("Expected consumedByExternalDisplay")
     }
     checkNear(afterDown.brightness, 0.6 + DisplayBrightnessMath.fineStep)
-    let ddcUp = controller.handleBrightnessKey(isUp: true, isKeyDown: false, mouseLocation: NSPoint(x: 2000, y: 500))
+    let ddcUp = controller.handleBrightnessKey(isUp: true, isKeyDown: false, mouseLocation: NSPoint(x: 500, y: 500))
     guard case .consumedByExternalDisplay(let afterUp) = ddcUp else {
         preconditionFailure("Expected consumedByExternalDisplay on keyUp")
     }
@@ -162,10 +193,110 @@ do {
     check(controller.displays[1].mode == .gamma, "3 DDC write failures should degrade mode to .gamma")
     check(mock.gammaCalls.contains(where: { $0.id == 2 }), "Fallback should apply gamma immediately")
 
+    mock.shouldDDCWriteSucceed = true
+    controller.refreshDisplays()
+    pumpMainRunLoop(seconds: 0.15)
+    check(controller.displays[1].mode == .ddc)
+    check(mock.restoredGammaIDs == [2], "Only the recovered hardware display releases its curve")
     controller.restoreAllGammaIfNeeded()
-    check(mock.restoredGammaCount == 1, "restoreAllGamma should be called once")
+    check(mock.restoredGammaIDs == [2, 3])
     controller.restoreAllGammaIfNeeded()
-    check(mock.restoredGammaCount == 1, "restoreAllGamma should be idempotent once cleared")
+    check(mock.restoredGammaIDs == [2, 3], "Restoring again must not touch any screen")
+}
+
+do {
+    let a = DDCHardwareIdentity(vendor: 1, model: 2, serial: 3, name: "Same")
+    let b = DDCHardwareIdentity(vendor: 1, model: 2, serial: 4, name: "Same")
+    let noSerial = DDCHardwareIdentity(vendor: 1, model: 2, serial: 0, name: "Same")
+    check(a.rank(b) == 0 && a.rank(a) > a.rank(noSerial))
+    let mock = MockDisplayAdapter()
+    mock.nativeSupported = false
+    mock.ddcProbeResults[2] = (102, 255)
+    let controller = DisplayBrightnessController(adapter: mock)
+    controller.refreshDisplays()
+    controller.setBrightness(for: 2, value: 0.7)
+    controller.setBrightness(for: 2, value: 0.8)
+    pumpMainRunLoop(seconds: 0.30)
+    check(mock.preparedIDs == [2, 3])
+    check(mock.ddcWrites.count == 1 && mock.ddcWrites[0].value == 204)
+    checkNear(controller.displays[1].brightness, 0.8)
+    mock.nativeWriteOK = false
+    controller.setBrightness(for: 1, value: 0.3)
+    checkNear(controller.displays[0].brightness, 0.8)
+    mock.gammaWriteOK = false
+    controller.setBrightness(for: 3, value: 0.2)
+    checkNear(controller.displays[2].brightness, 0.5)
+
+    mock.ddcProbeResults[2] = (51, 255)
+    pumpMainRunLoop(seconds: 0.55)
+    controller.refreshExternalBrightnesses()
+    pumpMainRunLoop(seconds: 0.10)
+    checkNear(controller.displays[1].brightness, 0.2)
+    controller.setBrightness(for: 2, value: 0.9)
+    mock.screens.remove(at: 1)
+    controller.refreshDisplays()
+    pumpMainRunLoop(seconds: 0.10)
+    check(mock.ddcWrites.count == 1, "A queued write must not survive unplug")
+}
+
+do {
+    let mock = MockDisplayAdapter()
+    mock.unresolved = [2, 3]
+    let controller = DisplayBrightnessController(adapter: mock)
+    controller.refreshDisplays()
+    controller.setBrightness(for: 2, value: 0.5)
+    pumpMainRunLoop(seconds: 0.1)
+    check(controller.displays[1].mode == .gamma && mock.ddcWrites.isEmpty)
+    controller.setBrightness(for: 2, value: 1)
+    check(mock.restoredGammaIDs == [2])
+}
+
+// Coalescing affects hardware access, not the final user intent or wake recovery.
+do {
+    let mock = MockDisplayAdapter()
+    let controller = DisplayBrightnessController(adapter: mock)
+    var topologyChanges = 0
+    controller.onTopologyChanged = { topologyChanges += 1 }
+    controller.refreshDisplays()
+    pumpMainRunLoop(seconds: 0.10)
+    let gammaStart = mock.gammaCalls.count
+    for n in 1...100 {
+        controller.setBrightness(for: 1, value: 0.7)
+        controller.setBrightness(for: 3, value: Double(n) / 125)
+    }
+    checkNear(controller.displays[2].brightness, 0.8)
+    pumpMainRunLoop(seconds: 0.25)
+    check(mock.nativeWriteCount == 1, "Repeated native events should reuse one verification")
+    check(mock.gammaCalls.count - gammaStart <= 2, "One burst needs at most a leading and trailing curve")
+    checkNear(mock.gammaCalls.last!.brightness, 0.8)
+    check(mock.saveCount == 1, "Persist the final confirmed software brightness once")
+    checkNear(mock.savedStorage["ext-gamma-3"]!, 0.8)
+    mock.ddcProbeResults[2] = (51, 255)
+    for _ in 0..<20 { controller.screensDidWake() }
+    controller.setBrightness(for: 2, value: 0.8)
+    pumpMainRunLoop(seconds: 0.40)
+    check(topologyChanges == 1, "Same geometry should not invalidate layout")
+    check(mock.preparationCount == 2, "One initial mapping and one mapping for the wake burst")
+    check(mock.ddcWrites.count == 1 && mock.ddcWrites[0].value == 204)
+    check(mock.probeCounts[3] == 2, "Wake should retry an unsupported channel")
+    pumpMainRunLoop(seconds: 0.55)
+    for _ in 0..<12 { controller.refreshExternalBrightnesses() }
+    pumpMainRunLoop(seconds: 0.10)
+    check(mock.probeCounts[3] == 2, "Panel opens should not keep retrying unsupported DDC")
+    check(mock.probeCounts[2] == 4, "Initial, wake, write confirmation and one OSD refresh")
+    print("Display mock: 100 native requests -> \(mock.nativeWriteCount) writes, 100 gamma requests -> \(mock.gammaCalls.count - gammaStart) writes, \(mock.saveCount) saves, 20 wake events -> \(mock.preparationCount - 1) remaps")
+}
+
+do {
+    let mock = MockDisplayAdapter()
+    mock.rangeAfterNextWrite = 255
+    let controller = DisplayBrightnessController(adapter: mock)
+    controller.refreshDisplays()
+    pumpMainRunLoop(seconds: 0.10)
+    controller.setBrightness(for: 2, value: 0.8)
+    pumpMainRunLoop(seconds: 0.55)
+    check(mock.ddcWrites.map { $0.value } == [80, 204], "One bounded correction for a changed hardware range")
+    checkNear(controller.displays[1].brightness, 0.8)
 }
 
 print("PASS: DDCCICodec, DisplayBrightnessMath, routing, and DDC->Gamma fallback verified")

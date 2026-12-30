@@ -4,6 +4,27 @@ All notable changes to **屏幕助手 (Mac Screen Assistant)** are documented in
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.8] - 2026-12-30
+
+### Added
+- **Window Maximize Feedback & App Exclusions**: Pressing `⌘ ↩` maximizes the active window to the screen's usable area and shows a brief confirmation HUD (in the Dynamic Island / notch area or at the top of the window's screen) accompanied by a soft tap sound (`copy-minimal.wav`). Added an **Exclude Apps** list under **Tools & General → Window Maximize** to preserve app-specific shortcuts.
+- **Build Identity & Temp-Directory Packaging**: Added `scripts/app-bundle.sh` and bundled `Contents/Resources/BuildInfo.txt` (`version`, `build`, `baseCommit`, `inputs`, `target`). Builds, icon checks, and DMG packaging now run in isolated temporary directories so Spotlight does not index duplicate `.app` copies, and `--skip-build` validates cache freshness.
+- **Narrow-Screen & Scrollable Control Center**: The centered desktop Control Center automatically switches to a single-column layout on narrow screens and becomes scrollable when content exceeds available height.
+
+### Improved
+- **Native Glass Popover & Smooth Appearance Transition**: Adopted native glass styling for the Menu Bar popover and smoother Light/Dark surface cross-fade transitions.
+- **Per-Item Theater Mode Recovery**: Theater Mode tracks restoration status per setting, restores automatic system appearance policies when originally enabled, retains unconfirmed items in the snapshot for retry when hardware becomes available, and handles legacy snapshots safely without unexpectedly starting indefinite Keep Awake.
+- **Multi-Display Brightness & DDC/CI Reliability**: Distinguished external displays and pending hardware writes per device, skipped ambiguous DDC/CI channels, preserved pre-existing Gamma curves and undid software adjustments on return to hardware control or normal exit, and coalesced rapid external slider writes.
+- **Lower Background Overhead (Builds 11–12)**: Lazily created the Settings window on first open, paused hidden quick-panel refreshes and released temporary views after ~20s idle, consolidated quick-panel measurement and display into a single view, refreshed only changed brightness rows with short-interval coalescing, skipped hidden tab animations, reduced idle keyboard-monitor polling, switched player automation to process-change updates, and paused player window queries during display sleep while still tracking exits and rechecking on wake.
+- **Code Modularization & Manual CI Scope**: Split menu management, keyboard monitoring, screen cleaning sessions, and Theater Mode environment wiring into dedicated source files (`AppMenus.swift`, `KeyboardMonitor.swift`, `CleaningSession.swift`, `AppTheaterModeEnvironment.swift`). Changed the GitHub Actions test workflow to manual `workflow_dispatch` with selectable suites.
+
+### Fixed
+- Fixed `⌘ ↩` failing to maximize a window when the system focused-app query returns unavailable; verified that the frontmost app and focused window have not changed before resizing, canceling if focus moved and leaving already-maximized or native fullscreen windows untouched.
+- Refined `⌘ ↩` behavior to maximize only (no toggle-restore or repeated feedback on an already-maximized window).
+- Improved login startup path updates, background login behavior (skipping quick panel and Accessibility prompt), and external brightness key routing across displays.
+
+---
+
 ## [1.1.7] - 2026-12-03
 
 Initial public open-source release on GitHub (`Mac-Screen-Assistant-open`).

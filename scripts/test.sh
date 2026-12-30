@@ -2,25 +2,41 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD_DIR="$PROJECT_ROOT/build"
-mkdir -p "$BUILD_DIR"
+source "$PROJECT_ROOT/scripts/app-bundle.sh"
+BUILD_DIR="$APP_TEMP_DIR"
+
+run_app_icon_check() (
+    unpack_screen_helper
+    printf '==> Running runtime app icon check\n'
+    "$APP_PATH/Contents/MacOS/NativeBrightness" --test-app-icon "$BUILD_DIR/runtime-icon.tiff"
+)
+
+if [[ "$#" -eq 1 && "$1" == "--app-icon-only" ]]; then
+    run_app_icon_check
+    exit 0
+fi
 
 WITH_APP_ICON=0
-for arg in "$@"; do
-    case "$arg" in
-        --with-app-icon)
-            WITH_APP_ICON=1
+SUITE=all
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --with-app-icon) WITH_APP_ICON=1 ;;
+        --suite)
+            if [[ "$#" -lt 2 ]]; then printf 'Missing suite name\n' >&2; exit 1; fi
+            shift
+            SUITE="$1"
             ;;
-        *)
-            printf 'Unknown option: %s\n' "$arg" >&2
-            exit 1
-            ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; exit 1 ;;
     esac
+    shift
 done
 
+MATCHED=0
 run_test() {
     local name="$1"
     shift
+    if [[ "$SUITE" != all && "$SUITE" != "$name" ]]; then return 0; fi
+    MATCHED=1
     local out="$BUILD_DIR/test-$name"
     printf '==> Running test suite: %s\n' "$name"
     swiftc "$@" -o "$out"
@@ -37,14 +53,12 @@ run_test "window-maximize" "$PROJECT_ROOT/Sources/WindowMaximizeShortcut.swift" 
 run_test "theater-mode" "$PROJECT_ROOT/Sources/DisplayFeatures.swift" "$PROJECT_ROOT/Sources/TheaterMode.swift" "$PROJECT_ROOT/tests/theater-mode/main.swift"
 run_test "player-fullscreen" "$PROJECT_ROOT/Sources/PlayerFullScreenMonitor.swift" "$PROJECT_ROOT/tests/player-fullscreen/main.swift"
 
+if [[ "$MATCHED" -eq 0 ]]; then
+    printf 'Unknown suite: %s\n' "$SUITE" >&2
+    exit 1
+fi
 if [[ "$WITH_APP_ICON" -eq 1 ]]; then
-    APP_BIN="$BUILD_DIR/屏幕助手.app/Contents/MacOS/NativeBrightness"
-    if [[ ! -x "$APP_BIN" ]]; then
-        printf 'App binary not found at %s. Run ./scripts/build.sh first.\n' "$APP_BIN" >&2
-        exit 1
-    fi
-    printf '==> Running runtime app icon check\n'
-    "$APP_BIN" --test-app-icon "$BUILD_DIR/runtime-icon.tiff"
+    run_app_icon_check
 fi
 
 printf 'All requested tests passed.\n'

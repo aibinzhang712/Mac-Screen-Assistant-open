@@ -22,19 +22,26 @@
 - macOS 27.0+
 - Xcode Command Line Tools（`swiftc`）
 
-### 常用命令
+### 构建与打包
 ```bash
-# 编译并用本地 ad hoc 签名校验
+# 编译、校验本地签名并缓存 build/屏幕助手.zip
 ./scripts/build.sh
 
-# 运行全部 9 组单元测试
-./scripts/test.sh
+# 使用当前缓存生成并校验 DMG，打印 SHA-256
+./scripts/package.sh --skip-build
+```
 
-# 连同运行期 App Icon 自检一起运行
-./scripts/test.sh --with-app-icon
+也可使用 `./scripts/package.sh` 一次完成构建与打包。自 1.1.8（构建 10）起，应用内的 `Contents/Resources/BuildInfo.txt` 记录 `baseCommit`、`inputs`、`target`、`version` 和 `build`。缓存过期时请重新构建。临时应用由脚本清理，安装请按 [README](README.md#下载与安装) 从 DMG 拖入「应用程序」。
 
-# 打包 DMG 安装包（默认先执行 build.sh）
-./scripts/package.sh
+### 按需测试
+
+默认跳过测试，只有用户明确要求时才执行指定范围。工作流仅支持手动触发（`workflow_dispatch`），推送和提交 PR 不自动运行。测试产物保存在临时目录，图标检查使用上述 ZIP 缓存。
+
+```bash
+./scripts/test.sh --suite startup  # 仅登录自启，九组中选一组
+./scripts/test.sh                  # 全部九组
+./scripts/test.sh --app-icon-only  # 仅运行期图标
+./scripts/test.sh --with-app-icon  # 全部九组及运行期图标
 ```
 
 ---
@@ -61,11 +68,6 @@
 ## Pull Request 流程
 
 1. Fork 本仓库并从 `main` 创建特性分支（如 `feat/ddc-support` 或 `fix/popover-layout`）。
-2. 保持改动聚焦单一主题；若涉及核心逻辑（如亮度计算、观影快照、全屏检测、窗口平铺），请同步在 `tests/` 下补充单元测试。
-3. 提交前务必确保以下命令全部通过：
-   ```bash
-   ./scripts/build.sh
-   ./scripts/test.sh --with-app-icon
-   ```
-4. 请勿将 `build/`、`dist/*.dmg` 或 `.DS_Store` 提交进 Pull Request。
-5. 提交 PR 时参考 PR 模板说明改动动机、方案与本地验证结果。
+2. 保持改动聚焦单一主题。涉及亮度计算、观影恢复、全屏检测或窗口铺满等核心逻辑时，同步在 `tests/` 下补充对应场景。
+3. 使用 PR 模板说明改动动机、方案和实际构建结果。逐项说明测试范围、结果或未执行情况。
+4. 公开贡献 PR 请勿提交 `build/`、`dist/*.dmg` 或 `.DS_Store`。开发仓库按项目规范同步安装包，公开发版另行处理，实际可下载的版本以 [GitHub Releases](https://github.com/aibinzhang712/Mac-Screen-Assistant-open/releases/latest) 为准。

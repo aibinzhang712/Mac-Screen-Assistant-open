@@ -140,27 +140,33 @@ final class ExternalBrightnessHUDController {
         }
 
         let panel = ensurePanel()
-        panel.appearance = appearance
+        if panel.appearance != appearance { panel.appearance = appearance }
 
         orderOutWorkItem?.cancel()
         orderOutWorkItem = nil
-        hideTimer?.invalidate()
 
-        hudState.displayName = item.name
-        hudState.modeLabel = item.mode.shortLabel
-        hudState.brightness = item.brightness
-        hudState.percentageText = item.percentageText
+        if hudState.displayName != item.name { hudState.displayName = item.name }
+        if hudState.modeLabel != item.modeShortLabel { hudState.modeLabel = item.modeShortLabel }
+        if hudState.brightness != item.brightness { hudState.brightness = item.brightness }
+        let percent = item.percentageText
+        if hudState.percentageText != percent { hudState.percentageText = percent }
 
         let frame = targetScreen.frame
         let origin = NSPoint(
             x: round(frame.midX - windowSize.width / 2),
             y: round(frame.minY + 54)
         )
-        panel.setFrame(NSRect(origin: origin, size: windowSize), display: false)
-        panel.orderFrontRegardless()
-        hudState.isVisible = true
+        let target = NSRect(origin: origin, size: windowSize)
+        if panel.frame != target { panel.setFrame(target, display: false) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        if !hudState.isVisible { hudState.isVisible = true }
 
-        let timer = Timer(timeInterval: 1.25, repeats: false) { [weak self] _ in
+        let deadline = Date(timeIntervalSinceNow: 1.25)
+        if let hideTimer, hideTimer.isValid {
+            hideTimer.fireDate = deadline
+            return
+        }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
             self?.fadeOut()
         }
         RunLoop.main.add(timer, forMode: .common)

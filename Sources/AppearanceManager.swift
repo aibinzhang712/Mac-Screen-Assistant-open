@@ -1,68 +1,16 @@
 import Cocoa
 
-enum AppAppearanceMode: String, CaseIterable, Equatable, Identifiable {
-    case light
+enum AppAppearanceMode: Equatable {
     case system
-    case dark
 
-    static let defaultsKey = "windowAppearance"
+    var windowAppearance: NSAppearance? { nil }
 
-    var id: String { rawValue }
+    func resolvesToDark(systemIsDark: Bool) -> Bool { systemIsDark }
 
-    var title: String {
-        switch self {
-        case .light: return "明亮模式"
-        case .system: return "跟随系统"
-        case .dark: return "黑暗模式"
+    static func migrateLegacyPreference(in defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: "windowAppearance") != nil {
+            defaults.removeObject(forKey: "windowAppearance")
         }
-    }
-
-    var tooltip: String {
-        "应用外观：\(title)"
-    }
-
-    var inactiveSymbol: String {
-        switch self {
-        case .light: return "sun.max"
-        case .system: return "circle.lefthalf.filled"
-        case .dark: return "moon"
-        }
-    }
-
-    var activeSymbol: String {
-        switch self {
-        case .light: return "sun.max.fill"
-        case .system: return "circle.lefthalf.filled"
-        case .dark: return "moon.stars.fill"
-        }
-    }
-
-    func resolvesToDark(systemIsDark: Bool) -> Bool {
-        switch self {
-        case .light: return false
-        case .system: return systemIsDark
-        case .dark: return true
-        }
-    }
-
-    var windowAppearance: NSAppearance? {
-        switch self {
-        case .light: return NSAppearance(named: .aqua)
-        case .system: return nil
-        case .dark: return NSAppearance(named: .darkAqua)
-        }
-    }
-
-    static func load(from defaults: UserDefaults = .standard) -> AppAppearanceMode {
-        guard let rawValue = defaults.string(forKey: defaultsKey),
-              let mode = AppAppearanceMode(rawValue: rawValue) else {
-            return .system
-        }
-        return mode
-    }
-
-    func save(to defaults: UserDefaults = .standard) {
-        defaults.set(rawValue, forKey: Self.defaultsKey)
     }
 }
 
@@ -126,6 +74,17 @@ private final class SkyLightThemeBridge {
         getThemeFn.map { $0() == 1 }
     }
 
+    var automaticAppearance: Bool? {
+        // Never disable a preference that we cannot reliably read and restore.
+        guard setAutoFn != nil, let getAutoFn else { return nil }
+        return getAutoFn()
+    }
+
+    func restoreAutomaticAppearance() {
+        guard automaticAppearance == false else { return }
+        setAutoFn?(true)
+    }
+
     func applyDarkMode(_ enabled: Bool) -> Bool {
         guard let setThemeFn else { return false }
         if getAutoFn?() == true {
@@ -147,7 +106,7 @@ final class SystemDarkModeController {
     private let executor: Executor
     private var distributedObserver: NSObjectProtocol?
     private var effectiveAppearanceObservation: NSKeyValueObservation?
-    private var inFlightTarget: Bool?
+    private var restoreAutomaticWhenSettled = false
     private var pendingTarget: Bool?
 
     private(set) var isDark: Bool
@@ -192,7 +151,7 @@ final class SystemDarkModeController {
             return
         }
 
-        let startPolling = {
+        Self.queue.async {
             guard SkyLightThemeBridge.shared.applyDarkMode(enabled) else {
                 fallbackOsascriptExecutor(enabled: enabled, completion: completion)
                 return
@@ -217,10 +176,8 @@ final class SystemDarkModeController {
                     }
 
                     if !retried && !settled && elapsed >= retryThresholdSeconds {
-                        DispatchQueue.main.async {
-                            _ = SkyLightThemeBridge.shared.applyDarkMode(enabled)
-                            schedulePoll(retried: true)
-                        }
+                        _ = SkyLightThemeBridge.shared.applyDarkMode(enabled)
+                        schedulePoll(retried: true)
                         return
                     }
 
@@ -240,12 +197,6 @@ final class SystemDarkModeController {
             }
 
             schedulePoll(retried: false)
-        }
-
-        if Thread.isMainThread {
-            startPolling()
-        } else {
-            DispatchQueue.main.async(execute: startPolling)
         }
     }
 
@@ -302,7 +253,22 @@ final class SystemDarkModeController {
         }
     }
 
+    var automaticAppearance: Bool? {
+        SkyLightThemeBridge.shared.automaticAppearance
+    }
+
+    func restoreAutomaticAppearance() {
+        if isSwitching {
+            pendingTarget = nil
+            restoreAutomaticWhenSettled = true
+            return
+        }
+        SkyLightThemeBridge.shared.restoreAutomaticAppearance()
+        syncFromSystem()
+    }
+
     func setDarkMode(_ enabled: Bool) {
+        restoreAutomaticWhenSettled = false
         isDark = enabled
         onChange?(enabled)
 
@@ -316,7 +282,6 @@ final class SystemDarkModeController {
     private func executeSwitch(to target: Bool) {
         let wasSwitching = isSwitching
         isSwitching = true
-        inFlightTarget = target
         pendingTarget = nil
         if !wasSwitching {
             onSwitchingChange?(true)
@@ -340,8 +305,12 @@ final class SystemDarkModeController {
                 }
 
                 self.isSwitching = false
-                self.inFlightTarget = nil
                 self.onSwitchingChange?(false)
+                if self.restoreAutomaticWhenSettled {
+                    self.restoreAutomaticWhenSettled = false
+                    self.restoreAutomaticAppearance()
+                    return
+                }
 
                 if case .failure(let error) = result {
                     let actual = self.reader()

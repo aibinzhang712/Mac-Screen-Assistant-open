@@ -37,9 +37,13 @@ final class MockDisplayFeaturesAdapter: DisplayFeaturesAdapting {
     var keyboardAutoWriteCount = 0
     var sleepCalls = 0
 
-    func autoBrightnessStatus() -> DisplayFeatureStatus { autoBrightness }
+    func displayStatuses() -> (auto: DisplayFeatureStatus, mirror: DisplayFeatureStatus) {
+        (autoBrightness, displayMirror)
+    }
 
-    func setAutoBrightness(_ enabled: Bool) -> Bool {
+    var autoBrightnessDisplayKey: String? = "builtin-test"
+    func setAutoBrightness(_ enabled: Bool, matching key: String?) -> Bool {
+        guard key == autoBrightnessDisplayKey else { return false }
         autoBrightnessWriteCount += 1
         guard setAutoBrightnessResult else { return false }
         autoBrightness = DisplayFeatureStatus(supported: autoBrightness.supported, available: autoBrightness.available, enabled: enabled)
@@ -64,7 +68,6 @@ final class MockDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return true
     }
 
-    func displayMirrorStatus() -> DisplayFeatureStatus { displayMirror }
 
     func setDisplayMirror(_ enabled: Bool) -> Bool {
         displayMirrorWriteCount += 1
@@ -108,9 +111,9 @@ final class MockDisplayFeaturesAdapter: DisplayFeaturesAdapting {
         return true
     }
 
-    func sleepDisplays() -> Bool {
+    func sleepDisplays(completion: @escaping (Bool) -> Void) {
         sleepCalls += 1
-        return sleepDisplaysResult
+        completion(sleepDisplaysResult)
     }
 }
 
@@ -290,6 +293,49 @@ do {
     check(MenuBarVisibilityMode.desktopOnly.hidesOnDesktop && !MenuBarVisibilityMode.desktopOnly.hidesInFullScreen)
     check(!MenuBarVisibilityMode.fullScreenOnly.hidesOnDesktop && MenuBarVisibilityMode.fullScreenOnly.hidesInFullScreen)
     check(!MenuBarVisibilityMode.alwaysShown.hidesOnDesktop && !MenuBarVisibilityMode.alwaysShown.hidesInFullScreen)
+}
+
+// A topological change between displaying the control and clicking it never redirects a write.
+do {
+    let adapter = MockDisplayFeaturesAdapter()
+    let controller = DisplayFeaturesController(adapter: adapter)
+    adapter.autoBrightnessDisplayKey = "external-1"
+    controller.setAutoBrightness(true)
+    check(adapter.autoBrightnessWriteCount == 0)
+    controller.setAutoBrightness(true)
+    check(adapter.autoBrightnessWriteCount == 1)
+}
+
+// Preserve automatic mode on failures and never write brightness after a failed mode switch.
+do {
+    let adapter = MockDisplayFeaturesAdapter()
+    let controller = DisplayFeaturesController(adapter: adapter)
+    adapter.setKeyboardAutoBrightnessResult = false
+    controller.setKeyboardBrightness(0.6)
+    check(adapter.keyboardBrightnessWriteCount == 0)
+    check(controller.state.keyboardBacklight.autoBrightnessEnabled)
+    adapter.setKeyboardAutoBrightnessResult = true
+    adapter.setKeyboardBrightnessResult = false
+    controller.setKeyboardBrightness(0.6)
+    check(adapter.keyboardBrightnessWriteCount == 1)
+    check(controller.state.keyboardBacklight.autoBrightnessEnabled)
+    check(controller.state.keyboardBacklight.brightness == 0.4)
+}
+
+// No real mirror or sleep commands are sent by these layout fixtures.
+do {
+    typealias Plan = SystemDisplayFeaturesAdapter.MirrorPlan
+    func plan(_ ids: [UInt32], _ primary: UInt32, _ mirrors: [UInt32: UInt32] = [:],
+              inactive: Set<UInt32> = []) -> Plan? {
+        Plan.resolve(awake: ids, primary: primary,
+                     mirrorSource: { mirrors[$0] }, isActive: { !inactive.contains($0) })
+    }
+    check(plan([1], 1) == nil)
+    check(plan([1,2,3], 2, inactive: [3]) == Plan(source: 2, targets: [1], mirrored: false, mixed: false))
+    check(plan([1,2,3], 1, [2:2,3:2]) == Plan(source: 2, targets: [3], mirrored: true, mixed: true))
+    check(plan([1,2,3,4], 4, [1:1,2:1,3:3,4:3]) == Plan(source: 3, targets: [4], mirrored: true, mixed: true))
+    check(plan([2,3], 2, [2:1,3:1]) == nil)
+    check(plan([1,2], 1, inactive: [1]) == nil)
 }
 
 print("PASS: DisplayFeaturesController tests")

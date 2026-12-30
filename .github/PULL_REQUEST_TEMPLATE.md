@@ -7,9 +7,9 @@
 - [ ] 已同步更新文档（如适用）
 
 ## 本地验证
-请确认已在 Apple Silicon Mac 上运行以下检查并全部通过：
+请说明在 Apple Silicon Mac 上实际执行的构建与测试范围、结果或未执行项：
 - [ ] `./scripts/build.sh`
-- [ ] `./scripts/test.sh --with-app-icon`
+- [ ] 按改动范围运行 `./scripts/test.sh`（请注明实际套件与结果，未执行请说明）
 
 ## 关联 Issue
 Closes #

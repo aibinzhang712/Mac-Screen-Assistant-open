@@ -1,23 +1,43 @@
 name: Unit Tests
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Select the requested test scope
+        required: true
+        type: choice
+        options:
+          - startup
+          - single-instance
+          - appearance
+          - keep-awake
+          - display-brightness
+          - display-features
+          - window-maximize
+          - theater-mode
+          - player-fullscreen
+          - app-icon-only
+          - all
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    name: Run Swift Unit Tests
+    name: Run selected Swift tests
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Swift toolchain
+      - name: Run selected scope
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
-          sw_vers
-          swift --version
-
-      - name: Run unit test suites
-        run: ./scripts/test.sh
+          if [[ "$SUITE" == app-icon-only ]]; then
+            ./scripts/build.sh
+            ./scripts/test.sh --app-icon-only
+          else
+            ./scripts/test.sh --suite "$SUITE"
+          fi
